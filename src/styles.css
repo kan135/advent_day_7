@@ -1,0 +1,378 @@
+:root {
+  color: #14201b;
+  font-family:
+    Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  font-synthesis: none;
+  line-height: 1.5;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  min-width: 320px;
+  min-height: 100vh;
+  background:
+    linear-gradient(135deg, rgba(229, 244, 239, 0.84), rgba(225, 235, 244, 0.78)),
+    #dceae4;
+}
+
+button,
+textarea {
+  font: inherit;
+}
+
+button {
+  border: 0;
+}
+
+.app-shell {
+  display: flex;
+  min-height: 100vh;
+  padding: 18px;
+}
+
+.chat-panel {
+  display: grid;
+  grid-template-rows: auto 1fr auto auto auto;
+  width: min(920px, 100%);
+  min-height: calc(100vh - 36px);
+  margin: 0 auto;
+  overflow: hidden;
+  border: 1px solid rgba(67, 92, 82, 0.18);
+  border-radius: 8px;
+  background: #e8efe9;
+  box-shadow: 0 20px 60px rgba(42, 67, 58, 0.18);
+}
+
+.chat-header {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 68px;
+  padding: 12px 18px;
+  background: #ffffff;
+  border-bottom: 1px solid rgba(73, 94, 86, 0.14);
+}
+
+.chat-avatar {
+  display: grid;
+  place-items: center;
+  width: 42px;
+  height: 42px;
+  flex: 0 0 auto;
+  border-radius: 50%;
+  background: #35a879;
+  color: #ffffff;
+  font-weight: 750;
+}
+
+.chat-title {
+  min-width: 0;
+  flex: 1;
+}
+
+.chat-title h1 {
+  margin: 0;
+  color: #15231d;
+  font-size: 18px;
+  font-weight: 760;
+  letter-spacing: 0;
+  line-height: 1.15;
+}
+
+.chat-title span {
+  display: block;
+  margin-top: 2px;
+  color: #6c7c74;
+  font-size: 13px;
+}
+
+.icon-button,
+.send-button {
+  display: grid;
+  place-items: center;
+  flex: 0 0 auto;
+  width: 42px;
+  height: 42px;
+  border-radius: 50%;
+  color: #60756c;
+  background: transparent;
+  cursor: pointer;
+  transition:
+    background-color 140ms ease,
+    color 140ms ease,
+    transform 140ms ease;
+}
+
+.icon-button:hover:not(:disabled),
+.send-button:hover:not(:disabled) {
+  background: rgba(49, 168, 120, 0.12);
+  color: #23835f;
+}
+
+.icon-button:active:not(:disabled),
+.send-button:active:not(:disabled) {
+  transform: scale(0.96);
+}
+
+.icon-button:disabled,
+.send-button:disabled {
+  color: #aab7b1;
+  cursor: not-allowed;
+}
+
+.message-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-height: 0;
+  padding: 20px 18px;
+  overflow-y: auto;
+  background:
+    radial-gradient(circle at 10px 10px, rgba(72, 112, 97, 0.09) 1px, transparent 1.5px),
+    #dfe9e3;
+  background-size: 22px 22px;
+}
+
+.empty-state {
+  align-self: center;
+  width: min(320px, 100%);
+  margin: auto 0;
+  padding: 14px 18px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.72);
+  color: #61746b;
+  text-align: center;
+  box-shadow: 0 12px 28px rgba(70, 92, 82, 0.1);
+}
+
+.empty-title {
+  color: #1e2c26;
+  font-size: 17px;
+  font-weight: 720;
+}
+
+.empty-copy {
+  margin-top: 4px;
+  font-size: 14px;
+}
+
+.message-row {
+  display: flex;
+  width: 100%;
+}
+
+.message-row.user {
+  justify-content: flex-end;
+}
+
+.message-row.assistant {
+  justify-content: flex-start;
+}
+
+.message-bubble {
+  max-width: min(680px, 78%);
+  padding: 9px 12px 7px;
+  border-radius: 8px;
+  color: #17251f;
+  box-shadow: 0 2px 10px rgba(55, 77, 68, 0.11);
+}
+
+.message-row.user .message-bubble {
+  border-bottom-right-radius: 3px;
+  background: #c7f2dc;
+}
+
+.message-row.assistant .message-bubble {
+  border-bottom-left-radius: 3px;
+  background: #ffffff;
+}
+
+.message-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 15px;
+  line-height: 1.45;
+}
+
+.message-meta {
+  margin-top: 6px;
+  color: #73847c;
+  font-size: 12px;
+  line-height: 1.2;
+}
+
+.typing-bubble {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 56px;
+  min-height: 34px;
+}
+
+.typing-bubble span {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #8ba39a;
+  animation: typingPulse 1.05s infinite ease-in-out;
+}
+
+.typing-bubble span:nth-child(2) {
+  animation-delay: 140ms;
+}
+
+.typing-bubble span:nth-child(3) {
+  animation-delay: 280ms;
+}
+
+.error-bar {
+  padding: 10px 18px;
+  border-top: 1px solid rgba(169, 65, 65, 0.2);
+  background: #fff0ef;
+  color: #8e302d;
+  font-size: 14px;
+}
+
+.context-meter {
+  display: grid;
+  gap: 6px;
+  padding: 9px 16px 10px;
+  border-top: 1px solid rgba(73, 94, 86, 0.12);
+  background: #fbfdfc;
+}
+
+.context-meter-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  color: #60756c;
+  font-size: 12px;
+  line-height: 1.2;
+}
+
+.context-meter-row span:last-child {
+  min-width: 0;
+  color: #33443d;
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+
+.context-meter-track {
+  width: 100%;
+  height: 5px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: #dce7e2;
+}
+
+.context-meter-fill {
+  height: 100%;
+  border-radius: inherit;
+  background: #35a879;
+  transition: width 180ms ease;
+}
+
+.composer {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  align-items: end;
+  gap: 10px;
+  padding: 12px 16px;
+  background: #ffffff;
+  border-top: 1px solid rgba(73, 94, 86, 0.14);
+}
+
+.composer textarea {
+  width: 100%;
+  max-height: 148px;
+  min-height: 44px;
+  resize: none;
+  padding: 11px 14px;
+  border: 1px solid #d8e1dc;
+  border-radius: 8px;
+  outline: none;
+  color: #17251f;
+  background: #f8fbf9;
+  font-size: 15px;
+  line-height: 1.4;
+  transition:
+    border-color 140ms ease,
+    box-shadow 140ms ease,
+    background-color 140ms ease;
+}
+
+.composer textarea:focus {
+  border-color: #35a879;
+  background: #ffffff;
+  box-shadow: 0 0 0 3px rgba(53, 168, 121, 0.14);
+}
+
+.composer textarea:disabled {
+  color: #87968f;
+  background: #f1f5f3;
+}
+
+.send-button {
+  color: #ffffff;
+  background: #35a879;
+}
+
+.send-button:hover:not(:disabled) {
+  background: #2d976c;
+  color: #ffffff;
+}
+
+.send-button:disabled {
+  background: #c9d4cf;
+  color: #ffffff;
+}
+
+@keyframes typingPulse {
+  0%,
+  80%,
+  100% {
+    opacity: 0.35;
+    transform: translateY(0);
+  }
+
+  40% {
+    opacity: 1;
+    transform: translateY(-3px);
+  }
+}
+
+@media (max-width: 720px) {
+  .app-shell {
+    padding: 0;
+  }
+
+  .chat-panel {
+    min-height: 100vh;
+    border: 0;
+    border-radius: 0;
+  }
+
+  .chat-header {
+    min-height: 62px;
+    padding: 10px 12px;
+  }
+
+  .message-list {
+    padding: 14px 10px;
+  }
+
+  .message-bubble {
+    max-width: 88%;
+  }
+
+  .composer {
+    padding: 10px;
+  }
+}
