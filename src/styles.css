@@ -207,6 +207,10 @@ button {
   line-height: 1.2;
 }
 
+.message-row.user .message-meta {
+  text-align: right;
+}
+
 .typing-bubble {
   display: flex;
   align-items: center;
@@ -262,6 +266,12 @@ button {
   color: #33443d;
   text-align: right;
   overflow-wrap: anywhere;
+}
+
+.context-meter-total {
+  color: #60756c;
+  font-size: 12px;
+  line-height: 1.2;
 }
 
 .context-meter-track {

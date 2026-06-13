@@ -17,6 +17,7 @@ type UiMessage = {
   id: string;
   role: Role;
   content: string;
+  inputTokens?: number | null;
   meta?: ResponseMeta;
 };
 
@@ -30,6 +31,8 @@ type StoredChatState = {
   messages: UiMessage[];
   contextTokens: number;
   contextTokensExact: boolean;
+  conversationTokens: number;
+  conversationTokensExact: boolean;
   contextWindowTokens: number | null;
   updatedAt?: string;
 };
@@ -75,17 +78,58 @@ function isUiMessage(message: unknown): message is UiMessage {
   );
 }
 
-function deriveLastContextTokens(messages: UiMessage[]) {
-  for (let index = messages.length - 1; index >= 0; index -= 1) {
-    const meta = messages[index].meta;
-    const value = meta?.contextTokens ?? meta?.totalTokens;
+function deriveContextTokensInfo(messages: UiMessage[]) {
+  let contextTokens = 0;
+  let contextTokensExact = true;
+  let hasAssistantMessages = false;
+  let hasUsableContextTokens = false;
+
+  for (const message of messages) {
+    if (message.role !== "assistant") {
+      continue;
+    }
+
+    hasAssistantMessages = true;
+    const value = message.meta?.contextTokens ?? message.meta?.totalTokens;
 
     if (typeof value === "number" && Number.isFinite(value) && value >= 0) {
-      return value;
+      contextTokens = value;
+      hasUsableContextTokens = true;
+    } else {
+      contextTokensExact = false;
     }
   }
 
-  return 0;
+  if (hasAssistantMessages && !hasUsableContextTokens) {
+    contextTokensExact = false;
+  }
+
+  return {
+    contextTokens,
+    contextTokensExact
+  };
+}
+
+function deriveConversationTokens(messages: UiMessage[]) {
+  let hasIncompleteAssistantMeta = false;
+  let conversationTokens = 0;
+
+  for (const message of messages) {
+    if (message.role !== "assistant") {
+      continue;
+    }
+
+    if (typeof message.meta?.totalTokens === "number") {
+      conversationTokens += message.meta.totalTokens;
+    } else {
+      hasIncompleteAssistantMeta = true;
+    }
+  }
+
+  return {
+    conversationTokens,
+    conversationTokensExact: !hasIncompleteAssistantMeta
+  };
 }
 
 function loadLegacyStoredState(): StoredChatState | null {
@@ -99,10 +143,12 @@ function loadLegacyStoredState(): StoredChatState | null {
     if (!Array.isArray(parsed)) {
       const stored = parsed as Partial<StoredChatState>;
       const messages = Array.isArray(stored.messages) ? stored.messages.filter(isUiMessage) : [];
+      const derivedContextTokens = deriveContextTokensInfo(messages);
       const contextTokens =
         typeof stored.contextTokens === "number" && Number.isFinite(stored.contextTokens)
           ? stored.contextTokens
-          : deriveLastContextTokens(messages);
+          : derivedContextTokens.contextTokens;
+      const conversationTokensInfo = deriveConversationTokens(messages);
       const contextWindowTokens =
         typeof stored.contextWindowTokens === "number" && Number.isFinite(stored.contextWindowTokens)
           ? stored.contextWindowTokens
@@ -111,17 +157,26 @@ function loadLegacyStoredState(): StoredChatState | null {
       return {
         messages,
         contextTokens: Math.max(0, contextTokens),
-        contextTokensExact: stored.contextTokensExact !== false,
+        contextTokensExact:
+          typeof stored.contextTokensExact === "boolean"
+            ? stored.contextTokensExact
+            : derivedContextTokens.contextTokensExact,
+        conversationTokens: conversationTokensInfo.conversationTokens,
+        conversationTokensExact: conversationTokensInfo.conversationTokensExact,
         contextWindowTokens
       };
     }
 
     const messages = parsed.filter(isUiMessage);
+    const derivedContextTokens = deriveContextTokensInfo(messages);
+    const conversationTokensInfo = deriveConversationTokens(messages);
 
     return {
       messages,
-      contextTokens: deriveLastContextTokens(messages),
-      contextTokensExact: true,
+      contextTokens: derivedContextTokens.contextTokens,
+      contextTokensExact: derivedContextTokens.contextTokensExact,
+      conversationTokens: conversationTokensInfo.conversationTokens,
+      conversationTokensExact: conversationTokensInfo.conversationTokensExact,
       contextWindowTokens: DEFAULT_CONTEXT_WINDOW_TOKENS
     };
   } catch {
@@ -145,8 +200,18 @@ function formatNumber(value: number | null) {
   return new Intl.NumberFormat("ru-RU").format(value);
 }
 
-function formatMeta(meta: ResponseMeta) {
-  return `${formatLatency(meta.latencyMs)} · ответ ${formatNumber(meta.completionTokens)} ток · всего ${formatNumber(meta.totalTokens)} ток`;
+function formatUserMeta(inputTokens: number | null | undefined) {
+  if (typeof inputTokens === "number") {
+    return `сообщение ~${formatNumber(inputTokens)} ток`;
+  }
+
+  return "сообщение: н/д";
+}
+
+function formatAssistantMeta(meta: ResponseMeta) {
+  return `${formatLatency(meta.latencyMs)} · вход контекста ${formatNumber(
+    meta.promptTokens
+  )} ток · ответ ${formatNumber(meta.completionTokens)} ток · всего ${formatNumber(meta.totalTokens)} ток`;
 }
 
 async function requestJson<T>(input: RequestInfo | URL, init: RequestInit, fallbackError: string) {
@@ -187,6 +252,8 @@ export default function App() {
   const [messages, setMessages] = useState<UiMessage[]>([]);
   const [contextTokens, setContextTokens] = useState(0);
   const [contextTokensExact, setContextTokensExact] = useState(true);
+  const [conversationTokens, setConversationTokens] = useState(0);
+  const [conversationTokensExact, setConversationTokensExact] = useState(true);
   const [contextWindowTokens, setContextWindowTokens] = useState<number | null>(
     DEFAULT_CONTEXT_WINDOW_TOKENS
   );
@@ -205,6 +272,8 @@ export default function App() {
     setMessages(state.messages);
     setContextTokens(state.contextTokens);
     setContextTokensExact(state.contextTokensExact);
+    setConversationTokens(state.conversationTokens);
+    setConversationTokensExact(state.conversationTokensExact);
     setContextWindowTokens(state.contextWindowTokens);
   }
 
@@ -365,12 +434,16 @@ export default function App() {
       messages,
       contextTokens,
       contextTokensExact,
+      conversationTokens,
+      conversationTokensExact,
       contextWindowTokens
     };
 
     setMessages([]);
     setContextTokens(0);
     setContextTokensExact(true);
+    setConversationTokens(0);
+    setConversationTokensExact(true);
     setError(null);
 
     try {
@@ -447,9 +520,12 @@ export default function App() {
             <article key={message.id} className={`message-row ${message.role}`}>
               <div className="message-bubble">
                 <div className="message-text">{message.content}</div>
+                {message.role === "user" && (
+                  <div className="message-meta">{formatUserMeta(message.inputTokens)}</div>
+                )}
                 {message.role === "assistant" && message.meta && (
                   <div className="message-meta" title={`Модель: ${message.meta.model}`}>
-                    {formatMeta(message.meta)}
+                    {formatAssistantMeta(message.meta)}
                   </div>
                 )}
               </div>
@@ -481,6 +557,11 @@ export default function App() {
             <span title={`Модель: ${model}`}>
               {contextTokensExact ? contextLabel : "точные токены: н/д"}
             </span>
+          </div>
+          <div className="context-meter-total">
+            {conversationTokensExact
+              ? `Потрачено в диалоге: ${formatNumber(conversationTokens)} ток`
+              : `Потрачено в диалоге: ${formatNumber(conversationTokens)}+ ток`}
           </div>
           <div
             className="context-meter-track"

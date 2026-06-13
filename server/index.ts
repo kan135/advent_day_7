@@ -25,6 +25,7 @@ type ResponseMeta = {
 
 type StoredMessage = ChatMessage & {
   id: string;
+  inputTokens?: number | null;
   meta?: ResponseMeta;
 };
 
@@ -32,6 +33,8 @@ type UserChatState = {
   messages: StoredMessage[];
   contextTokens: number;
   contextTokensExact: boolean;
+  conversationTokens: number;
+  conversationTokensExact: boolean;
   contextWindowTokens: number | null;
   updatedAt: string;
 };
@@ -136,21 +139,63 @@ function normalizeStoredMessage(value: unknown): StoredMessage | null {
     id: typeof record.id === "string" && record.id.trim() ? record.id : createId(),
     role: record.role,
     content: record.content.trim(),
+    inputTokens: normalizeNullableNumber(record.inputTokens),
     meta: normalizeMeta(record.meta)
   };
 }
 
-function deriveLastContextTokens(messages: StoredMessage[]) {
-  for (let index = messages.length - 1; index >= 0; index -= 1) {
-    const meta = messages[index].meta;
-    const value = meta?.contextTokens ?? meta?.totalTokens;
+function deriveContextTokensInfo(messages: StoredMessage[]) {
+  let contextTokens = 0;
+  let contextTokensExact = true;
+  let hasAssistantMessages = false;
+  let hasUsableContextTokens = false;
+
+  for (const message of messages) {
+    if (message.role !== "assistant") {
+      continue;
+    }
+
+    hasAssistantMessages = true;
+    const value = message.meta?.contextTokens ?? message.meta?.totalTokens;
 
     if (typeof value === "number" && Number.isFinite(value) && value >= 0) {
-      return value;
+      contextTokens = value;
+      hasUsableContextTokens = true;
+    } else {
+      contextTokensExact = false;
     }
   }
 
-  return 0;
+  if (hasAssistantMessages && !hasUsableContextTokens) {
+    contextTokensExact = false;
+  }
+
+  return {
+    contextTokens,
+    contextTokensExact
+  };
+}
+
+function deriveConversationTokens(messages: StoredMessage[]) {
+  let hasIncompleteAssistantMeta = false;
+  let conversationTokens = 0;
+
+  for (const message of messages) {
+    if (message.role !== "assistant") {
+      continue;
+    }
+
+    if (typeof message.meta?.totalTokens === "number") {
+      conversationTokens += message.meta.totalTokens;
+    } else {
+      hasIncompleteAssistantMeta = true;
+    }
+  }
+
+  return {
+    conversationTokens,
+    conversationTokensExact: !hasIncompleteAssistantMeta
+  };
 }
 
 function createEmptyState(): UserChatState {
@@ -158,6 +203,8 @@ function createEmptyState(): UserChatState {
     messages: [],
     contextTokens: 0,
     contextTokensExact: true,
+    conversationTokens: 0,
+    conversationTokensExact: true,
     contextWindowTokens: contextWindowTokens ?? DEFAULT_CONTEXT_WINDOW_TOKENS,
     updatedAt: new Date().toISOString()
   };
@@ -175,7 +222,21 @@ function normalizeUserState(value: unknown): UserChatState {
       })
     : [];
 
-  const contextTokens = normalizeNumber(value.contextTokens, deriveLastContextTokens(messages));
+  const derivedContextTokens = deriveContextTokensInfo(messages);
+  const contextTokens = normalizeNumber(value.contextTokens, derivedContextTokens.contextTokens);
+  const contextTokensExact =
+    typeof value.contextTokensExact === "boolean"
+      ? value.contextTokensExact
+      : derivedContextTokens.contextTokensExact;
+  const conversationTokensInfo = deriveConversationTokens(messages);
+  const conversationTokens =
+    typeof value.conversationTokens === "number" && Number.isFinite(value.conversationTokens)
+      ? value.conversationTokens
+      : conversationTokensInfo.conversationTokens;
+  const conversationTokensExact =
+    typeof value.conversationTokensExact === "boolean"
+      ? value.conversationTokensExact
+      : conversationTokensInfo.conversationTokensExact;
   const contextWindow =
     typeof value.contextWindowTokens === "number" && Number.isFinite(value.contextWindowTokens)
       ? value.contextWindowTokens
@@ -184,7 +245,9 @@ function normalizeUserState(value: unknown): UserChatState {
   return {
     messages,
     contextTokens,
-    contextTokensExact: value.contextTokensExact !== false,
+    contextTokensExact,
+    conversationTokens,
+    conversationTokensExact,
     contextWindowTokens: contextWindow,
     updatedAt:
       typeof value.updatedAt === "string" && value.updatedAt.trim()
@@ -366,6 +429,15 @@ app.post("/api/chat", async (request, response) => {
 
     const latencyMs = Math.round(performance.now() - startedAt);
     const answer = completion.choices[0]?.message?.content?.trim();
+    const promptTokens = completion.usage?.prompt_tokens ?? null;
+    const completionTokens = completion.usage?.completion_tokens ?? null;
+    const totalTokens = completion.usage?.total_tokens ?? null;
+    const inputTokens =
+      currentState.contextTokensExact &&
+      typeof promptTokens === "number" &&
+      typeof currentState.contextTokens === "number"
+        ? Math.max(0, promptTokens - currentState.contextTokens)
+        : null;
 
     if (!answer) {
       response.status(502).json({
@@ -376,10 +448,10 @@ app.post("/api/chat", async (request, response) => {
 
     const meta: ResponseMeta = {
       latencyMs,
-      promptTokens: completion.usage?.prompt_tokens ?? null,
-      completionTokens: completion.usage?.completion_tokens ?? null,
-      totalTokens: completion.usage?.total_tokens ?? null,
-      contextTokens: completion.usage?.total_tokens ?? null,
+      promptTokens,
+      completionTokens,
+      totalTokens,
+      contextTokens: totalTokens,
       contextWindowTokens,
       model: completion.model ?? model
     };
@@ -389,12 +461,22 @@ app.post("/api/chat", async (request, response) => {
       content: answer,
       meta
     };
+    const userMessageWithTokens: StoredMessage = {
+      ...userMessage,
+      inputTokens
+    };
     const nextState: UserChatState = {
       ...currentState,
-      messages: [...messages, assistantMessage],
+      messages: [...currentState.messages, userMessageWithTokens, assistantMessage],
       contextTokens:
         typeof meta.contextTokens === "number" ? meta.contextTokens : currentState.contextTokens,
       contextTokensExact: typeof meta.contextTokens === "number",
+      conversationTokens:
+        typeof totalTokens === "number"
+          ? currentState.conversationTokens + totalTokens
+          : currentState.conversationTokens,
+      conversationTokensExact:
+        currentState.conversationTokensExact && typeof totalTokens === "number",
       contextWindowTokens: meta.contextWindowTokens
     };
 
