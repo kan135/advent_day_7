@@ -32,6 +32,10 @@ No test runner is configured yet. For now, treat `npm run build` as the required
 
 The current history only contains `Initial DeepSeek chat app`, so no detailed commit convention is established. Use short, imperative commit subjects such as `Add chat history validation` or `Fix context meter display`. Pull requests should describe the user-visible change, list verification commands run, link related issues when available, and include screenshots for UI changes.
 
+## Change Specifications
+
+After every completed task, add a specification file under `specifications/` that briefly describes what changed, which files were touched, and any verification performed. Keep the file focused on the completed work so the repository preserves a readable change history.
+
 ## Security & Configuration
 
 Do not commit `.env`, `server/data/*.json`, `dist/`, or `node_modules/`. Copy `.env.example` to `.env` and set `DEEPSEEK_API_KEY`; optionally override `DEEPSEEK_MODEL` and `PORT`. Keep API keys server-side in `server/index.ts` and expose only `/api/*` routes to the browser.
