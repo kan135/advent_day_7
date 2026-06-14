@@ -13,6 +13,12 @@ type ResponseMeta = {
   model: string;
 };
 
+type ContextSummary = {
+  content: string;
+  summarizedMessageCount: number;
+  updatedAt: string;
+};
+
 type UiMessage = {
   id: string;
   role: Role;
@@ -34,6 +40,7 @@ type StoredChatState = {
   conversationTokens: number;
   conversationTokensExact: boolean;
   contextWindowTokens: number | null;
+  contextSummary?: ContextSummary;
   updatedAt?: string;
 };
 
@@ -214,6 +221,21 @@ function formatAssistantMeta(meta: ResponseMeta) {
   )} ток · ответ ${formatNumber(meta.completionTokens)} ток · всего ${formatNumber(meta.totalTokens)} ток`;
 }
 
+function formatSummaryUpdatedAt(updatedAt: string) {
+  const date = new Date(updatedAt);
+
+  if (Number.isNaN(date.getTime())) {
+    return "дата обновления: н/д";
+  }
+
+  return new Intl.DateTimeFormat("ru-RU", {
+    day: "2-digit",
+    month: "short",
+    hour: "2-digit",
+    minute: "2-digit"
+  }).format(date);
+}
+
 async function requestJson<T>(input: RequestInfo | URL, init: RequestInit, fallbackError: string) {
   const response = await fetch(input, init);
   const rawBody = await response.text();
@@ -257,6 +279,7 @@ export default function App() {
   const [contextWindowTokens, setContextWindowTokens] = useState<number | null>(
     DEFAULT_CONTEXT_WINDOW_TOKENS
   );
+  const [contextSummary, setContextSummary] = useState<ContextSummary | null>(null);
   const [model, setModel] = useState("deepseek-v4-flash");
   const [draft, setDraft] = useState("");
   const [isSending, setIsSending] = useState(false);
@@ -275,6 +298,7 @@ export default function App() {
     setConversationTokens(state.conversationTokens);
     setConversationTokensExact(state.conversationTokensExact);
     setContextWindowTokens(state.contextWindowTokens);
+    setContextSummary(state.contextSummary ?? null);
   }
 
   useEffect(() => {
@@ -436,7 +460,8 @@ export default function App() {
       contextTokensExact,
       conversationTokens,
       conversationTokensExact,
-      contextWindowTokens
+      contextWindowTokens,
+      contextSummary: contextSummary ?? undefined
     };
 
     setMessages([]);
@@ -444,6 +469,7 @@ export default function App() {
     setContextTokensExact(true);
     setConversationTokens(0);
     setConversationTokensExact(true);
+    setContextSummary(null);
     setError(null);
 
     try {
@@ -502,6 +528,19 @@ export default function App() {
         </header>
 
         <div className="message-list" aria-live="polite">
+          {contextSummary && (
+            <section className="context-summary" aria-label="Сводка контекста">
+              <div className="context-summary-header">
+                <div className="context-summary-title">Сводка контекста</div>
+                <div className="context-summary-meta">
+                  <span>{formatSummaryUpdatedAt(contextSummary.updatedAt)}</span>
+                  <span>{contextSummary.summarizedMessageCount} сообщ.</span>
+                </div>
+              </div>
+              <div className="context-summary-body">{contextSummary.content}</div>
+            </section>
+          )}
+
           {!hasMessages && !isLoadingHistory && (
             <div className="empty-state">
               <div className="empty-title">Новый чат</div>

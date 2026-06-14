@@ -37,8 +37,8 @@ button {
 }
 
 .chat-panel {
-  display: grid;
-  grid-template-rows: auto 1fr auto auto auto;
+  display: flex;
+  flex-direction: column;
   width: min(920px, 100%);
   min-height: calc(100vh - 36px);
   margin: 0 auto;
@@ -130,6 +130,7 @@ button {
   display: flex;
   flex-direction: column;
   gap: 8px;
+  flex: 1 1 auto;
   min-height: 0;
   padding: 20px 18px;
   overflow-y: auto;
@@ -137,6 +138,48 @@ button {
     radial-gradient(circle at 10px 10px, rgba(72, 112, 97, 0.09) 1px, transparent 1.5px),
     #dfe9e3;
   background-size: 22px 22px;
+}
+
+.context-summary {
+  display: grid;
+  gap: 8px;
+  padding: 12px 16px 14px;
+  border-bottom: 1px solid rgba(73, 94, 86, 0.12);
+  background: rgba(246, 250, 248, 0.94);
+}
+
+.context-summary-header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.context-summary-title {
+  min-width: 0;
+  color: #1d2c26;
+  font-size: 13px;
+  font-weight: 720;
+  letter-spacing: 0;
+  text-transform: uppercase;
+}
+
+.context-summary-meta {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+  color: #6d7d75;
+  font-size: 12px;
+  line-height: 1.2;
+}
+
+.context-summary-body {
+  color: #23332d;
+  font-size: 13px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .empty-state {
@@ -376,6 +419,15 @@ button {
 
   .message-list {
     padding: 14px 10px;
+  }
+
+  .context-summary {
+    padding: 10px 12px 12px;
+  }
+
+  .context-summary-header {
+    align-items: flex-start;
+    flex-direction: column;
   }
 
   .message-bubble {

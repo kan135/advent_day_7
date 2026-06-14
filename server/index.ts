@@ -58,7 +58,7 @@ type StoredUserChatState = {
   updatedAt: string;
 };
 
-type UserChatState = Omit<StoredUserChatState, "contextSummary">;
+type UserChatState = StoredUserChatState;
 
 type ChatHistoryStore = {
   version: 1;
@@ -73,7 +73,8 @@ const MODEL_CONTEXT_WINDOWS: Record<string, number> = {
 };
 
 const DEFAULT_CONTEXT_WINDOW_TOKENS = 1_000_000;
-const RAW_CONTEXT_MESSAGE_LIMIT = 10;
+const RAW_CONTEXT_MESSAGE_LIMIT = 5;
+const PROMPT_RAW_MESSAGE_LIMIT = RAW_CONTEXT_MESSAGE_LIMIT - 2;
 const USER_ID_PATTERN = /^[a-zA-Z0-9_-]{8,128}$/;
 const serverDir = dirname(fileURLToPath(import.meta.url));
 const historyDir = join(serverDir, "data");
@@ -292,16 +293,6 @@ function normalizeUserState(value: unknown): StoredUserChatState {
       ? value.contextWindowTokens
       : contextWindowTokens ?? DEFAULT_CONTEXT_WINDOW_TOKENS;
   const contextSummary = normalizeContextSummary(value.contextSummary);
-  const normalizedContextSummary =
-    contextSummary && messages.length > 0
-      ? {
-          ...contextSummary,
-          summarizedMessageCount: Math.min(
-            contextSummary.summarizedMessageCount,
-            Math.max(0, messages.length - RAW_CONTEXT_MESSAGE_LIMIT)
-          )
-        }
-      : contextSummary;
 
   return {
     messages,
@@ -310,7 +301,7 @@ function normalizeUserState(value: unknown): StoredUserChatState {
     conversationTokens,
     conversationTokensExact,
     contextWindowTokens: contextWindow,
-    contextSummary: normalizedContextSummary,
+    contextSummary,
     updatedAt:
       typeof value.updatedAt === "string" && value.updatedAt.trim()
         ? value.updatedAt
@@ -403,13 +394,43 @@ function toCompletionMessages(messages: StoredMessage[], systemMessage?: string)
   return completionMessages;
 }
 
-function splitContextMessages(messages: StoredMessage[], newUserMessage: StoredMessage) {
-  const allMessages = [...messages, newUserMessage];
-  const overflowCount = Math.max(0, allMessages.length - RAW_CONTEXT_MESSAGE_LIMIT);
+function buildSummaryUpdatePrompt(
+  previousSummary: ContextSummary | undefined,
+  messages: StoredMessage[]
+) {
+  const previousSummaryText = previousSummary?.content.trim() || "(none)";
+  const messageBlock = messages
+    .map((message, index) => `${index + 1}. ${message.role}: ${message.content}`)
+    .join("\n");
+
+  return [
+    "Existing summary to carry forward:",
+    previousSummaryText,
+    "",
+    "New raw messages to fold into the summary:",
+    messageBlock || "(none)"
+  ].join("\n");
+}
+
+function splitContextMessages(
+  messages: StoredMessage[],
+  newUserMessage: StoredMessage,
+  summarizedMessageCount: number
+) {
+  const promptExistingMessages = messages.slice(-PROMPT_RAW_MESSAGE_LIMIT);
+  const promptMessages = [...promptExistingMessages, newUserMessage];
+  const promptCutoff = Math.max(0, messages.length - promptExistingMessages.length);
+  // Legacy full-history states may already have a summarized prefix. Once the state is compact,
+  // always summarize only the raw messages that fall out of the prompt tail.
+  const logicalSummaryStart =
+    messages.length > RAW_CONTEXT_MESSAGE_LIMIT
+      ? Math.min(summarizedMessageCount, promptCutoff)
+      : 0;
+  const messagesToSummarize = messages.slice(logicalSummaryStart, promptCutoff);
 
   return {
-    overflowMessages: allMessages.slice(0, overflowCount),
-    rawMessages: allMessages.slice(-RAW_CONTEXT_MESSAGE_LIMIT)
+    promptMessages,
+    messagesToSummarize
   };
 }
 
@@ -421,10 +442,7 @@ async function updateContextSummary(
     throw new Error("DEEPSEEK_API_KEY is not configured. Create .env from .env.example.");
   }
 
-  const previousSummaryText = previousSummary?.content.trim() || "(none)";
-  const messageBlock = messages
-    .map((message, index) => `${index + 1}. ${message.role}: ${message.content}`)
-    .join("\n");
+  const summaryPrompt = buildSummaryUpdatePrompt(previousSummary, messages);
 
   const completion = await client.chat.completions.create({
     model,
@@ -433,13 +451,14 @@ async function updateContextSummary(
         role: "system",
         content:
           "You maintain a hidden running summary of a chat conversation for internal context. " +
-          "Update the summary using the previous summary and only the new messages below. " +
-          "Keep it concise but complete. Preserve facts, decisions, preferences, unresolved questions, names, and constraints. " +
+          "Rewrite the running summary by carrying the existing summary forward and folding in only the new raw messages below. " +
+          "Do not replace the summary with the new messages alone. Keep it concise but complete. " +
+          "Preserve facts, decisions, preferences, unresolved questions, names, and constraints. " +
           "Do not mention that you are a summary. Output only the updated summary text."
       },
       {
         role: "user",
-        content: `Previous summary:\n${previousSummaryText}\n\nNew messages:\n${messageBlock}`
+        content: summaryPrompt
       }
     ],
     stream: false,
@@ -473,8 +492,10 @@ async function updateContextSummary(
 }
 
 function toPublicState(state: StoredUserChatState): UserChatState {
-  const { contextSummary: _contextSummary, ...publicState } = state;
-  return publicState;
+  return {
+    ...state,
+    messages: state.messages.slice(-RAW_CONTEXT_MESSAGE_LIMIT)
+  };
 }
 
 function sendInvalidUserId(response: express.Response) {
@@ -568,17 +589,21 @@ app.post("/api/chat", async (request, response) => {
     content
   };
   const startedAt = performance.now();
-  const { overflowMessages, rawMessages } = splitContextMessages(currentState.messages, userMessage);
   const summarizedMessageCount = currentState.contextSummary?.summarizedMessageCount ?? 0;
+  const { promptMessages, messagesToSummarize } = splitContextMessages(
+    currentState.messages,
+    userMessage,
+    summarizedMessageCount
+  );
 
   try {
     let summaryUpdate: SummaryUpdateResult | null = null;
     let nextSummary = currentState.contextSummary;
 
-    if (overflowMessages.length > summarizedMessageCount) {
+    if (messagesToSummarize.length > 0) {
       summaryUpdate = await updateContextSummary(
         currentState.contextSummary,
-        overflowMessages.slice(summarizedMessageCount)
+        messagesToSummarize
       );
       nextSummary = summaryUpdate.summary;
     }
@@ -586,7 +611,7 @@ app.post("/api/chat", async (request, response) => {
     const summaryContent = nextSummary?.content.trim() || "";
     const hiddenSummaryUsed = Boolean(nextSummary);
     const completionMessages = toCompletionMessages(
-      rawMessages,
+      promptMessages,
       summaryContent ? `Hidden conversation summary:\n${summaryContent}` : undefined
     );
 
@@ -646,7 +671,9 @@ app.post("/api/chat", async (request, response) => {
     };
     const nextState: StoredUserChatState = {
       ...currentState,
-      messages: [...currentState.messages, userMessageWithTokens, assistantMessage],
+      messages: [...currentState.messages, userMessageWithTokens, assistantMessage].slice(
+        -RAW_CONTEXT_MESSAGE_LIMIT
+      ),
       contextSummary: nextSummary ?? currentState.contextSummary,
       contextTokens:
         typeof meta.contextTokens === "number" ? meta.contextTokens : currentState.contextTokens,
