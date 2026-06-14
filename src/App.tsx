@@ -1,7 +1,8 @@
-import { Paperclip, Send, Trash2, X } from "lucide-react";
+import { Bookmark, GitBranch, Paperclip, Send, SlidersHorizontal, Trash2, X } from "lucide-react";
 import { ChangeEvent, FormEvent, KeyboardEvent, useEffect, useRef, useState } from "react";
 
 type Role = "user" | "assistant";
+type StrategyName = "sliding-window" | "sticky-facts" | "branching";
 
 type UiAttachment = {
   id: string;
@@ -30,6 +31,11 @@ type UiMessage = {
   meta?: ResponseMeta;
 };
 
+type BranchSummary = {
+  messageCount: number;
+  updatedAt: string;
+};
+
 type HealthResponse = {
   model: string;
   configured: boolean;
@@ -38,6 +44,10 @@ type HealthResponse = {
 
 type StoredChatState = {
   messages: UiMessage[];
+  facts: Record<string, string>;
+  strategy: StrategyName;
+  activeBranchId: string | null;
+  branches: Record<string, BranchSummary>;
   contextTokens: number;
   contextTokensExact: boolean;
   conversationTokens: number;
@@ -49,6 +59,36 @@ type StoredChatState = {
 const LEGACY_STORAGE_KEY = "deepseek-telegram-chat:messages";
 const USER_ID_STORAGE_KEY = "deepseek-telegram-chat:user-id";
 const DEFAULT_CONTEXT_WINDOW_TOKENS = 1_000_000;
+const CONTEXT_MESSAGE_WINDOW = 5;
+const STRATEGY_OPTIONS: Array<{
+  id: StrategyName;
+  label: string;
+  title: string;
+  description: string;
+  icon: typeof SlidersHorizontal;
+}> = [
+  {
+    id: "sliding-window",
+    label: "Sliding Window",
+    title: "Sliding Window",
+    description: "Последние 5 сообщений",
+    icon: SlidersHorizontal
+  },
+  {
+    id: "sticky-facts",
+    label: "Sticky Facts",
+    title: "Sticky Facts",
+    description: "Факты + последние 5 сообщений",
+    icon: Bookmark
+  },
+  {
+    id: "branching",
+    label: "Branching",
+    title: "Branching",
+    description: "Ветки после checkpoint",
+    icon: GitBranch
+  }
+];
 const ALLOWED_ATTACHMENT_EXTENSIONS = new Set([
   "txt",
   "md",
@@ -145,6 +185,54 @@ function isSupportedAttachmentName(name: string) {
   return ALLOWED_ATTACHMENT_EXTENSIONS.has(name.slice(dotIndex + 1).toLowerCase());
 }
 
+function parseQuestionnaireFactKey(key: string) {
+  const match = key.match(/^(question|answer)_(\d+)$/i);
+
+  if (!match) {
+    return null;
+  }
+
+  return {
+    kind: match[1].toLowerCase() as "question" | "answer",
+    index: Number(match[2])
+  };
+}
+
+function buildStickyFactGroups(facts: Record<string, string>) {
+  const generalEntries: Array<[string, string]> = [];
+  const questionnaireMap = new Map<number, { question: string; answer: string }>();
+
+  for (const [key, value] of Object.entries(facts)) {
+    const questionnaireKey = parseQuestionnaireFactKey(key);
+
+    if (!questionnaireKey) {
+      generalEntries.push([key, value]);
+      continue;
+    }
+
+    const existing = questionnaireMap.get(questionnaireKey.index) ?? {
+      question: "",
+      answer: ""
+    };
+
+    existing[questionnaireKey.kind] = value;
+    questionnaireMap.set(questionnaireKey.index, existing);
+  }
+
+  const questionnairePairs = Array.from(questionnaireMap.entries())
+    .sort(([leftIndex], [rightIndex]) => leftIndex - rightIndex)
+    .map(([index, pair]) => ({
+      index,
+      question: pair.question,
+      answer: pair.answer
+    }));
+
+  return {
+    generalEntries,
+    questionnairePairs
+  };
+}
+
 function formatAttachmentSize(size: number) {
   if (size < 1024) {
     return `${size} B`;
@@ -235,6 +323,10 @@ function loadLegacyStoredState(): StoredChatState | null {
 
       return {
         messages,
+        facts: {},
+        strategy: "sliding-window",
+        activeBranchId: null,
+        branches: {},
         contextTokens: Math.max(0, contextTokens),
         contextTokensExact:
           typeof stored.contextTokensExact === "boolean"
@@ -250,12 +342,16 @@ function loadLegacyStoredState(): StoredChatState | null {
     const derivedContextTokens = deriveContextTokensInfo(messages);
     const conversationTokensInfo = deriveConversationTokens(messages);
 
-    return {
-      messages,
-      contextTokens: derivedContextTokens.contextTokens,
-      contextTokensExact: derivedContextTokens.contextTokensExact,
-      conversationTokens: conversationTokensInfo.conversationTokens,
-      conversationTokensExact: conversationTokensInfo.conversationTokensExact,
+      return {
+        messages,
+        facts: {},
+        strategy: "sliding-window",
+        activeBranchId: null,
+        branches: {},
+        contextTokens: derivedContextTokens.contextTokens,
+        contextTokensExact: derivedContextTokens.contextTokensExact,
+        conversationTokens: conversationTokensInfo.conversationTokens,
+        conversationTokensExact: conversationTokensInfo.conversationTokensExact,
       contextWindowTokens: DEFAULT_CONTEXT_WINDOW_TOKENS
     };
   } catch {
@@ -277,6 +373,32 @@ function formatNumber(value: number | null) {
   }
 
   return new Intl.NumberFormat("ru-RU").format(value);
+}
+
+function getStrategyMeta(strategy: StrategyName) {
+  return STRATEGY_OPTIONS.find((option) => option.id === strategy) ?? STRATEGY_OPTIONS[0];
+}
+
+function createEmptyUiState(
+  strategy: StrategyName,
+  nextContextWindowTokens: number | null = DEFAULT_CONTEXT_WINDOW_TOKENS
+): StoredChatState {
+  return {
+    messages: [],
+    facts: {},
+    strategy,
+    activeBranchId: null,
+    branches: {},
+    contextTokens: 0,
+    contextTokensExact: true,
+    conversationTokens: 0,
+    conversationTokensExact: true,
+    contextWindowTokens: nextContextWindowTokens
+  };
+}
+
+function isStrategyName(value: unknown): value is StrategyName {
+  return value === "sliding-window" || value === "sticky-facts" || value === "branching";
 }
 
 function formatUserMeta(inputTokens: number | null | undefined) {
@@ -329,6 +451,10 @@ async function requestJson<T>(input: RequestInfo | URL, init: RequestInit, fallb
 export default function App() {
   const [userId] = useState(getOrCreateUserId);
   const [messages, setMessages] = useState<UiMessage[]>([]);
+  const [facts, setFacts] = useState<Record<string, string>>({});
+  const [strategy, setStrategy] = useState<StrategyName>("sliding-window");
+  const [activeBranchId, setActiveBranchId] = useState<string | null>(null);
+  const [branches, setBranches] = useState<Record<string, BranchSummary>>({});
   const [contextTokens, setContextTokens] = useState(0);
   const [contextTokensExact, setContextTokensExact] = useState(true);
   const [conversationTokens, setConversationTokens] = useState(0);
@@ -341,6 +467,7 @@ export default function App() {
   const [selectedAttachment, setSelectedAttachment] = useState<UiAttachment | null>(null);
   const [isSending, setIsSending] = useState(false);
   const [isLoadingHistory, setIsLoadingHistory] = useState(true);
+  const [isMutatingState, setIsMutatingState] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const endRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
@@ -348,10 +475,14 @@ export default function App() {
   const attachmentSelectionIdRef = useRef(0);
 
   const hasMessages = messages.length > 0;
-  const isBusy = isSending || isLoadingHistory;
+  const isBusy = isSending || isLoadingHistory || isMutatingState;
 
   function applyChatState(state: StoredChatState) {
     setMessages(state.messages);
+    setFacts(state.facts ?? {});
+    setStrategy(isStrategyName(state.strategy) ? state.strategy : "sliding-window");
+    setActiveBranchId(state.activeBranchId);
+    setBranches(state.branches ?? {});
     setContextTokens(state.contextTokens);
     setContextTokensExact(state.contextTokensExact);
     setConversationTokens(state.conversationTokens);
@@ -497,6 +628,38 @@ export default function App() {
     }
   }
 
+  function captureUiState() {
+    return {
+      messages,
+      facts,
+      strategy,
+      activeBranchId,
+      branches,
+      contextTokens,
+      contextTokensExact,
+      conversationTokens,
+      conversationTokensExact,
+      contextWindowTokens,
+      draft,
+      selectedAttachment
+    };
+  }
+
+  function restoreUiState(snapshot: ReturnType<typeof captureUiState>) {
+    setMessages(snapshot.messages);
+    setFacts(snapshot.facts);
+    setStrategy(snapshot.strategy);
+    setActiveBranchId(snapshot.activeBranchId);
+    setBranches(snapshot.branches);
+    setContextTokens(snapshot.contextTokens);
+    setContextTokensExact(snapshot.contextTokensExact);
+    setConversationTokens(snapshot.conversationTokens);
+    setConversationTokensExact(snapshot.conversationTokensExact);
+    setContextWindowTokens(snapshot.contextWindowTokens);
+    setDraft(snapshot.draft);
+    setSelectedAttachment(snapshot.selectedAttachment);
+  }
+
   async function sendMessage(event?: FormEvent<HTMLFormElement>) {
     event?.preventDefault();
 
@@ -513,11 +676,15 @@ export default function App() {
       content,
       attachments: attachment ? [attachment] : undefined
     };
+    const snapshot = captureUiState();
 
     setDraft("");
     setSelectedAttachment(null);
     setError(null);
-    setMessages((current) => [...current, userMessage]);
+    setMessages((current) => {
+      const nextMessages = [...current, userMessage];
+      return strategy === "sliding-window" ? nextMessages.slice(-CONTEXT_MESSAGE_WINDOW) : nextMessages;
+    });
     setIsSending(true);
 
     try {
@@ -550,12 +717,135 @@ export default function App() {
         caughtError instanceof Error ? caughtError.message : "Не удалось получить ответ DeepSeek.";
 
       setError(message);
-      setMessages((current) => current.filter((messageItem) => messageItem.id !== userMessage.id));
-      setDraft(content);
-      setSelectedAttachment(attachment);
+      restoreUiState(snapshot);
       inputRef.current?.focus();
     } finally {
       setIsSending(false);
+    }
+  }
+
+  async function switchStrategy(nextStrategy: StrategyName) {
+    if (nextStrategy === strategy || isBusy) {
+      return;
+    }
+
+    const confirmed = window.confirm(
+      "Сменить стратегию и очистить чат с текущим контекстом?"
+    );
+    if (!confirmed) {
+      return;
+    }
+
+    const snapshot = captureUiState();
+    const emptyState = createEmptyUiState(nextStrategy, contextWindowTokens);
+
+    setIsMutatingState(true);
+    setError(null);
+    applyChatState(emptyState);
+    setDraft("");
+    setSelectedAttachment(null);
+    if (attachmentInputRef.current) {
+      attachmentInputRef.current.value = "";
+    }
+    attachmentSelectionIdRef.current += 1;
+
+    try {
+      const chatState = await requestJson<StoredChatState>(
+        "/api/strategy",
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json"
+          },
+          body: JSON.stringify({
+            userId,
+            strategy: nextStrategy
+          })
+        },
+        "Не удалось сменить стратегию."
+      );
+
+      applyChatState(chatState);
+      inputRef.current?.focus();
+    } catch (caughtError) {
+      const message =
+        caughtError instanceof Error ? caughtError.message : "Не удалось сменить стратегию.";
+
+      restoreUiState(snapshot);
+      setError(message);
+    } finally {
+      setIsMutatingState(false);
+    }
+  }
+
+  async function createBranchCheckpoint() {
+    if (strategy !== "branching" || isBusy || Object.keys(branches).length > 0) {
+      return;
+    }
+
+    setIsMutatingState(true);
+    setError(null);
+
+    try {
+      const chatState = await requestJson<StoredChatState>(
+        "/api/branch/checkpoint",
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json"
+          },
+          body: JSON.stringify({
+            userId
+          })
+        },
+        "Не удалось создать branch checkpoint."
+      );
+
+      applyChatState(chatState);
+      inputRef.current?.focus();
+    } catch (caughtError) {
+      const message =
+        caughtError instanceof Error ? caughtError.message : "Не удалось создать branch checkpoint.";
+
+      setError(message);
+    } finally {
+      setIsMutatingState(false);
+    }
+  }
+
+  async function switchBranch(branchId: string) {
+    if (strategy !== "branching" || branchId === activeBranchId || isBusy) {
+      return;
+    }
+
+    setIsMutatingState(true);
+    setError(null);
+
+    try {
+      const chatState = await requestJson<StoredChatState>(
+        "/api/branch/active",
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json"
+          },
+          body: JSON.stringify({
+            userId,
+            branchId
+          })
+        },
+        "Не удалось переключить ветку."
+      );
+
+      applyChatState(chatState);
+      inputRef.current?.focus();
+    } catch (caughtError) {
+      const message =
+        caughtError instanceof Error ? caughtError.message : "Не удалось переключить ветку.";
+
+      setError(message);
+    } finally {
+      setIsMutatingState(false);
     }
   }
 
@@ -576,20 +866,17 @@ export default function App() {
       return;
     }
 
-    const previousState: StoredChatState = {
-      messages,
-      contextTokens,
-      contextTokensExact,
-      conversationTokens,
-      conversationTokensExact,
-      contextWindowTokens
-    };
+    const snapshot = captureUiState();
+    const emptyState = createEmptyUiState(strategy, contextWindowTokens);
 
-    setMessages([]);
-    setContextTokens(0);
-    setContextTokensExact(true);
-    setConversationTokens(0);
-    setConversationTokensExact(true);
+    setIsMutatingState(true);
+    applyChatState(emptyState);
+    setDraft("");
+    setSelectedAttachment(null);
+    if (attachmentInputRef.current) {
+      attachmentInputRef.current.value = "";
+    }
+    attachmentSelectionIdRef.current += 1;
     setError(null);
 
     try {
@@ -608,8 +895,10 @@ export default function App() {
       const message =
         caughtError instanceof Error ? caughtError.message : "Не удалось очистить историю чата.";
 
-      applyChatState(previousState);
+      restoreUiState(snapshot);
       setError(message);
+    } finally {
+      setIsMutatingState(false);
     }
   }
 
@@ -623,6 +912,11 @@ export default function App() {
     contextPercent === null
       ? "лимит контекста: н/д"
       : `${contextPercent}% · ${formatNumber(contextTokens)}/${formatNumber(contextWindowTokens)}`;
+  const activeStrategyMeta = getStrategyMeta(strategy);
+  const branchIds = Object.keys(branches).sort();
+  const hasBranchCheckpoint = branchIds.length > 0;
+  const activeBranchSummary = activeBranchId ? branches[activeBranchId] ?? null : null;
+  const stickyFactGroups = buildStickyFactGroups(facts);
 
   return (
     <main className="app-shell">
@@ -633,7 +927,13 @@ export default function App() {
           </div>
           <div className="chat-title">
             <h1>DeepSeek</h1>
-            <span>{isLoadingHistory ? "загрузка истории..." : isSending ? "печатает..." : "API chat"}</span>
+            <span>
+              {isLoadingHistory
+                ? "загрузка истории..."
+                : isSending
+                  ? "печатает..."
+                  : activeStrategyMeta.title}
+            </span>
           </div>
           <button
             className="icon-button"
@@ -646,6 +946,134 @@ export default function App() {
             <Trash2 size={19} strokeWidth={2.1} />
           </button>
         </header>
+
+        <div className="strategy-selector" role="tablist" aria-label="Стратегии контекста">
+          {STRATEGY_OPTIONS.map((option) => {
+            const Icon = option.icon;
+            const isActive = strategy === option.id;
+
+            return (
+              <button
+                key={option.id}
+                className={`strategy-card${isActive ? " is-active" : ""}`}
+                type="button"
+                onClick={() => void switchStrategy(option.id)}
+                disabled={isBusy}
+                aria-pressed={isActive}
+                aria-label={`${option.label}: ${option.description}`}
+                title={`${option.title} · ${option.description}`}
+              >
+                <span className="strategy-card-icon" aria-hidden="true">
+                  <Icon size={18} strokeWidth={2.15} />
+                </span>
+                <span className="strategy-card-copy">
+                  <span className="strategy-card-title">{option.title}</span>
+                  <span className="strategy-card-description">{option.description}</span>
+                </span>
+              </button>
+            );
+          })}
+        </div>
+
+        {strategy === "branching" && (
+          <div className="branch-controls" aria-label="Управление ветками">
+            {!hasBranchCheckpoint ? (
+              <button
+                className="branch-action"
+                type="button"
+                onClick={() => void createBranchCheckpoint()}
+                disabled={isBusy || !hasMessages}
+                aria-label="Создать checkpoint"
+                title="Создать checkpoint"
+              >
+                <GitBranch size={16} strokeWidth={2.2} />
+                <span>Создать checkpoint</span>
+              </button>
+            ) : (
+              <>
+                <div className="branch-list" role="tablist" aria-label="Активная ветка">
+                  {branchIds.map((branchId) => {
+                    const branch = branches[branchId];
+                    const isActive = branchId === activeBranchId;
+
+                    return (
+                      <button
+                        key={branchId}
+                        className={`branch-chip${isActive ? " is-active" : ""}`}
+                        type="button"
+                        onClick={() => void switchBranch(branchId)}
+                        disabled={isBusy || isActive}
+                        aria-pressed={isActive}
+                        aria-label={`Переключить на ${branchId}`}
+                        title={`${branchId} · ${branch.messageCount} сообщений`}
+                      >
+                        <GitBranch size={14} strokeWidth={2.2} />
+                        <span>{branchId}</span>
+                        <span className="branch-chip-meta">{branch.messageCount}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+                <div className="branch-status">
+                  {activeBranchId ? `Активная ветка: ${activeBranchId}` : "Checkpoint не создан"}
+                  {activeBranchSummary ? ` · ${activeBranchSummary.messageCount} сообщений` : ""}
+                </div>
+              </>
+            )}
+          </div>
+        )}
+
+        {strategy === "sticky-facts" && (
+          <div className="facts-panel" aria-label="Сохраненные sticky facts">
+            <div className="facts-panel-header">
+              <span>Память Sticky Facts</span>
+              <span>Отправляются вместе с последними 5 сообщениями</span>
+            </div>
+            {stickyFactGroups.generalEntries.length > 0 ||
+            stickyFactGroups.questionnairePairs.length > 0 ? (
+              <div className="facts-sections">
+                {stickyFactGroups.generalEntries.length > 0 && (
+                  <section className="facts-section">
+                    <div className="facts-section-title">Общие факты</div>
+                    <div className="facts-list">
+                      {stickyFactGroups.generalEntries.map(([key, value]) => (
+                        <div className="fact-row" key={key}>
+                          <span className="fact-key">{key}</span>
+                          <span className="fact-value">{value}</span>
+                        </div>
+                      ))}
+                    </div>
+                  </section>
+                )}
+
+                {stickyFactGroups.questionnairePairs.length > 0 && (
+                  <section className="facts-section">
+                    <div className="facts-section-title">Опросник</div>
+                    <div className="fact-pairs">
+                      {stickyFactGroups.questionnairePairs.map((pair) => (
+                        <div className="fact-pair" key={pair.index}>
+                          <div className="fact-pair-title">Вопрос {pair.index}</div>
+                          <div className="fact-pair-body">
+                            <div className="fact-pair-line">
+                              <span className="fact-pair-label">Q</span>
+                              <span className="fact-pair-text">{pair.question || "—"}</span>
+                            </div>
+                            <div className="fact-pair-line">
+                              <span className="fact-pair-label">A</span>
+                              <span className="fact-pair-text">{pair.answer || "—"}</span>
+                            </div>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </section>
+                )}
+              </div>
+            ) : (
+              <div className="facts-empty">Фактов пока нет</div>
+            )}
+          </div>
+        )}
 
         <div className="message-list" aria-live="polite">
           {!hasMessages && !isLoadingHistory && (

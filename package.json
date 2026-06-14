@@ -8,6 +8,7 @@
     "dev:server": "tsx watch server/index.ts",
     "dev:web": "vite --host 0.0.0.0",
     "build": "tsc --noEmit && vite build",
+    "check:sticky-facts": "tsx scripts/check-sticky-facts.ts",
     "preview": "vite preview --host 0.0.0.0",
     "start": "tsx server/index.ts"
   },

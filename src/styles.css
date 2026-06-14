@@ -38,7 +38,7 @@ button {
 
 .chat-panel {
   display: grid;
-  grid-template-rows: auto 1fr auto auto auto;
+  grid-template-rows: auto auto auto 1fr auto auto auto;
   width: min(920px, 100%);
   min-height: calc(100vh - 36px);
   margin: 0 auto;
@@ -90,6 +90,7 @@ button {
   margin-top: 2px;
   color: #6c7c74;
   font-size: 13px;
+  overflow-wrap: anywhere;
 }
 
 .icon-button,
@@ -124,6 +125,316 @@ button {
 .send-button:disabled {
   color: #aab7b1;
   cursor: not-allowed;
+}
+
+.strategy-selector {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  padding: 12px 16px;
+  background: #f6faf8;
+  border-bottom: 1px solid rgba(73, 94, 86, 0.1);
+}
+
+.strategy-card {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 11px 12px;
+  border: 1px solid #d9e4df;
+  border-radius: 8px;
+  background: #ffffff;
+  color: #31433b;
+  text-align: left;
+  cursor: pointer;
+  transition:
+    border-color 140ms ease,
+    background-color 140ms ease,
+    color 140ms ease,
+    box-shadow 140ms ease;
+}
+
+.strategy-card:hover:not(:disabled) {
+  border-color: #9fc9b4;
+  background: #f7fbf8;
+}
+
+.strategy-card.is-active {
+  border-color: #35a879;
+  background: #edf8f3;
+  color: #17362a;
+  box-shadow: inset 0 0 0 1px rgba(53, 168, 121, 0.12);
+}
+
+.strategy-card:disabled {
+  cursor: not-allowed;
+  opacity: 0.72;
+}
+
+.strategy-card-icon {
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  background: #eef5f1;
+  color: #4f6b61;
+}
+
+.strategy-card.is-active .strategy-card-icon {
+  background: rgba(53, 168, 121, 0.14);
+  color: #2d8f66;
+}
+
+.strategy-card-copy {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.strategy-card-title {
+  font-size: 13px;
+  font-weight: 700;
+  line-height: 1.2;
+}
+
+.strategy-card-description {
+  color: #66776f;
+  font-size: 12px;
+  line-height: 1.25;
+  overflow-wrap: anywhere;
+}
+
+.strategy-card.is-active .strategy-card-description {
+  color: #335247;
+}
+
+.branch-controls {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 16px 12px;
+  background: #fbfdfc;
+  border-bottom: 1px solid rgba(73, 94, 86, 0.1);
+}
+
+.branch-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+
+.branch-action,
+.branch-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 34px;
+  padding: 7px 11px;
+  border: 1px solid #d9e4df;
+  border-radius: 8px;
+  background: #ffffff;
+  color: #31433b;
+  cursor: pointer;
+  transition:
+    border-color 140ms ease,
+    background-color 140ms ease,
+    color 140ms ease,
+    box-shadow 140ms ease;
+}
+
+.branch-action:hover:not(:disabled),
+.branch-chip:hover:not(:disabled) {
+  border-color: #9fc9b4;
+  background: #f7fbf8;
+}
+
+.branch-action:disabled,
+.branch-chip:disabled {
+  cursor: not-allowed;
+  opacity: 0.72;
+}
+
+.branch-action {
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.branch-chip.is-active {
+  border-color: #35a879;
+  background: #edf8f3;
+  color: #17362a;
+  box-shadow: inset 0 0 0 1px rgba(53, 168, 121, 0.12);
+}
+
+.branch-chip span:last-child {
+  color: #5f7269;
+  font-size: 12px;
+}
+
+.branch-chip.is-active span:last-child {
+  color: #2d8f66;
+}
+
+.branch-chip-meta {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.branch-status {
+  flex: 0 0 auto;
+  color: #62746b;
+  font-size: 12px;
+  line-height: 1.3;
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+
+.facts-panel {
+  display: grid;
+  gap: 10px;
+  padding: 10px 16px 12px;
+  background: #fbfdfc;
+  border-bottom: 1px solid rgba(73, 94, 86, 0.1);
+}
+
+.facts-panel-header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  color: #60756c;
+  font-size: 12px;
+  line-height: 1.3;
+}
+
+.facts-panel-header span:first-child {
+  color: #243730;
+  font-size: 13px;
+  font-weight: 720;
+}
+
+.facts-panel-header span:last-child {
+  min-width: 0;
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+
+.facts-sections {
+  display: grid;
+  gap: 10px;
+}
+
+.facts-section {
+  display: grid;
+  gap: 6px;
+}
+
+.facts-section-title {
+  color: #243730;
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1.2;
+}
+
+.facts-list {
+  display: grid;
+  gap: 6px;
+}
+
+.fact-row {
+  display: grid;
+  grid-template-columns: minmax(96px, 0.32fr) minmax(0, 1fr);
+  gap: 8px;
+  align-items: start;
+  padding: 7px 9px;
+  border: 1px solid #d9e4df;
+  border-radius: 8px;
+  background: #ffffff;
+  color: #243730;
+  font-size: 12px;
+  line-height: 1.35;
+}
+
+.fact-key {
+  min-width: 0;
+  color: #2d8f66;
+  font-weight: 700;
+  overflow-wrap: anywhere;
+}
+
+.fact-value {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.fact-pairs {
+  display: grid;
+  gap: 8px;
+}
+
+.fact-pair {
+  display: grid;
+  gap: 7px;
+  padding: 9px 10px;
+  border: 1px solid #d9e4df;
+  border-radius: 8px;
+  background: #ffffff;
+}
+
+.fact-pair-title {
+  color: #2d8f66;
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1.2;
+}
+
+.fact-pair-body {
+  display: grid;
+  gap: 6px;
+}
+
+.fact-pair-line {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 8px;
+  align-items: start;
+  color: #243730;
+  font-size: 12px;
+  line-height: 1.35;
+}
+
+.fact-pair-label {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 22px;
+  min-height: 22px;
+  border-radius: 999px;
+  background: #eef5f1;
+  color: #2d8f66;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+}
+
+.fact-pair-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.facts-empty {
+  padding: 8px 10px;
+  border: 1px dashed #cbdad3;
+  border-radius: 8px;
+  color: #60756c;
+  background: #ffffff;
+  font-size: 13px;
+  line-height: 1.35;
 }
 
 .message-list {
@@ -456,6 +767,48 @@ button {
   .chat-header {
     min-height: 62px;
     padding: 10px 12px;
+  }
+
+  .strategy-selector {
+    grid-template-columns: 1fr;
+    padding: 10px 12px;
+  }
+
+  .branch-controls {
+    flex-direction: column;
+    align-items: stretch;
+    padding: 10px 12px 12px;
+  }
+
+  .branch-list {
+    width: 100%;
+  }
+
+  .branch-action,
+  .branch-chip {
+    width: 100%;
+    justify-content: center;
+  }
+
+  .branch-status {
+    text-align: left;
+  }
+
+  .facts-panel {
+    padding: 10px 12px 12px;
+  }
+
+  .facts-panel-header {
+    display: grid;
+    gap: 2px;
+  }
+
+  .facts-panel-header span:last-child {
+    text-align: left;
+  }
+
+  .fact-row {
+    grid-template-columns: 1fr;
   }
 
   .message-list {
