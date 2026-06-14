@@ -13,6 +13,13 @@ type ChatMessage = {
   content: string;
 };
 
+type CompletionRole = ChatRole | "system";
+
+type CompletionMessage = {
+  role: CompletionRole;
+  content: string;
+};
+
 type ResponseMeta = {
   latencyMs: number;
   promptTokens: number | null;
@@ -29,19 +36,33 @@ type StoredMessage = ChatMessage & {
   meta?: ResponseMeta;
 };
 
-type UserChatState = {
+type ContextSummary = {
+  content: string;
+  summarizedMessageCount: number;
+  updatedAt: string;
+};
+
+type SummaryUpdateResult = {
+  summary: ContextSummary;
+  totalTokens: number | null;
+};
+
+type StoredUserChatState = {
   messages: StoredMessage[];
   contextTokens: number;
   contextTokensExact: boolean;
   conversationTokens: number;
   conversationTokensExact: boolean;
   contextWindowTokens: number | null;
+  contextSummary?: ContextSummary;
   updatedAt: string;
 };
 
+type UserChatState = Omit<StoredUserChatState, "contextSummary">;
+
 type ChatHistoryStore = {
   version: 1;
-  users: Record<string, UserChatState>;
+  users: Record<string, StoredUserChatState>;
 };
 
 const MODEL_CONTEXT_WINDOWS: Record<string, number> = {
@@ -52,6 +73,7 @@ const MODEL_CONTEXT_WINDOWS: Record<string, number> = {
 };
 
 const DEFAULT_CONTEXT_WINDOW_TOKENS = 1_000_000;
+const RAW_CONTEXT_MESSAGE_LIMIT = 10;
 const USER_ID_PATTERN = /^[a-zA-Z0-9_-]{8,128}$/;
 const serverDir = dirname(fileURLToPath(import.meta.url));
 const historyDir = join(serverDir, "data");
@@ -110,6 +132,33 @@ function normalizeNumber(value: unknown, fallback: number) {
 
 function normalizeNullableNumber(value: unknown) {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
+}
+
+function normalizeContextSummary(value: unknown): ContextSummary | undefined {
+  if (!isRecord(value)) {
+    return undefined;
+  }
+
+  const summarizedMessageCount =
+    typeof value.summarizedMessageCount === "number" &&
+    Number.isFinite(value.summarizedMessageCount) &&
+    value.summarizedMessageCount >= 0
+      ? Math.floor(value.summarizedMessageCount)
+      : null;
+  const content = typeof value.content === "string" ? value.content.trim() : "";
+
+  if (!content || summarizedMessageCount === null) {
+    return undefined;
+  }
+
+  return {
+    content,
+    summarizedMessageCount,
+    updatedAt:
+      typeof value.updatedAt === "string" && value.updatedAt.trim()
+        ? value.updatedAt
+        : new Date().toISOString()
+  };
 }
 
 function normalizeMeta(value: unknown): ResponseMeta | undefined {
@@ -198,7 +247,7 @@ function deriveConversationTokens(messages: StoredMessage[]) {
   };
 }
 
-function createEmptyState(): UserChatState {
+function createEmptyState(): StoredUserChatState {
   return {
     messages: [],
     contextTokens: 0,
@@ -206,11 +255,12 @@ function createEmptyState(): UserChatState {
     conversationTokens: 0,
     conversationTokensExact: true,
     contextWindowTokens: contextWindowTokens ?? DEFAULT_CONTEXT_WINDOW_TOKENS,
+    contextSummary: undefined,
     updatedAt: new Date().toISOString()
   };
 }
 
-function normalizeUserState(value: unknown): UserChatState {
+function normalizeUserState(value: unknown): StoredUserChatState {
   if (!isRecord(value)) {
     return createEmptyState();
   }
@@ -241,6 +291,17 @@ function normalizeUserState(value: unknown): UserChatState {
     typeof value.contextWindowTokens === "number" && Number.isFinite(value.contextWindowTokens)
       ? value.contextWindowTokens
       : contextWindowTokens ?? DEFAULT_CONTEXT_WINDOW_TOKENS;
+  const contextSummary = normalizeContextSummary(value.contextSummary);
+  const normalizedContextSummary =
+    contextSummary && messages.length > 0
+      ? {
+          ...contextSummary,
+          summarizedMessageCount: Math.min(
+            contextSummary.summarizedMessageCount,
+            Math.max(0, messages.length - RAW_CONTEXT_MESSAGE_LIMIT)
+          )
+        }
+      : contextSummary;
 
   return {
     messages,
@@ -249,10 +310,20 @@ function normalizeUserState(value: unknown): UserChatState {
     conversationTokens,
     conversationTokensExact,
     contextWindowTokens: contextWindow,
+    contextSummary: normalizedContextSummary,
     updatedAt:
       typeof value.updatedAt === "string" && value.updatedAt.trim()
         ? value.updatedAt
         : new Date().toISOString()
+  };
+}
+
+function normalizeClientUserState(value: unknown): StoredUserChatState {
+  const normalized = normalizeUserState(value);
+
+  return {
+    ...normalized,
+    contextSummary: undefined
   };
 }
 
@@ -264,7 +335,7 @@ function normalizeStore(value: unknown): ChatHistoryStore {
     };
   }
 
-  const users: Record<string, UserChatState> = {};
+  const users: Record<string, StoredUserChatState> = {};
   for (const [userId, userState] of Object.entries(value.users)) {
     if (isValidUserId(userId)) {
       users[userId] = normalizeUserState(userState);
@@ -305,18 +376,105 @@ function getUserState(userId: string) {
   return store.users[userId] ?? createEmptyState();
 }
 
-function setUserState(userId: string, state: UserChatState) {
+function setUserState(userId: string, state: StoredUserChatState) {
   store.users[userId] = {
     ...state,
     updatedAt: new Date().toISOString()
   };
 }
 
-function toCompletionMessages(messages: StoredMessage[]): ChatMessage[] {
-  return messages.map((message) => ({
-    role: message.role,
-    content: message.content
-  }));
+function toCompletionMessages(messages: StoredMessage[], systemMessage?: string): CompletionMessage[] {
+  const completionMessages: CompletionMessage[] = [];
+
+  if (systemMessage) {
+    completionMessages.push({
+      role: "system",
+      content: systemMessage
+    });
+  }
+
+  for (const message of messages) {
+    completionMessages.push({
+      role: message.role,
+      content: message.content
+    });
+  }
+
+  return completionMessages;
+}
+
+function splitContextMessages(messages: StoredMessage[], newUserMessage: StoredMessage) {
+  const allMessages = [...messages, newUserMessage];
+  const overflowCount = Math.max(0, allMessages.length - RAW_CONTEXT_MESSAGE_LIMIT);
+
+  return {
+    overflowMessages: allMessages.slice(0, overflowCount),
+    rawMessages: allMessages.slice(-RAW_CONTEXT_MESSAGE_LIMIT)
+  };
+}
+
+async function updateContextSummary(
+  previousSummary: ContextSummary | undefined,
+  messages: StoredMessage[]
+): Promise<SummaryUpdateResult> {
+  if (!client) {
+    throw new Error("DEEPSEEK_API_KEY is not configured. Create .env from .env.example.");
+  }
+
+  const previousSummaryText = previousSummary?.content.trim() || "(none)";
+  const messageBlock = messages
+    .map((message, index) => `${index + 1}. ${message.role}: ${message.content}`)
+    .join("\n");
+
+  const completion = await client.chat.completions.create({
+    model,
+    messages: [
+      {
+        role: "system",
+        content:
+          "You maintain a hidden running summary of a chat conversation for internal context. " +
+          "Update the summary using the previous summary and only the new messages below. " +
+          "Keep it concise but complete. Preserve facts, decisions, preferences, unresolved questions, names, and constraints. " +
+          "Do not mention that you are a summary. Output only the updated summary text."
+      },
+      {
+        role: "user",
+        content: `Previous summary:\n${previousSummaryText}\n\nNew messages:\n${messageBlock}`
+      }
+    ],
+    stream: false,
+    thinking: {
+      type: "disabled"
+    }
+  } as Parameters<typeof client.chat.completions.create>[0] & {
+    stream: false;
+    thinking: {
+      type: "disabled";
+    };
+  });
+
+  const summary = completion.choices[0]?.message?.content?.trim();
+  const totalTokens = completion.usage?.total_tokens ?? null;
+
+  if (!summary) {
+    throw new Error("DeepSeek returned an empty summary.");
+  }
+
+  return {
+    summary: {
+      content: summary,
+      summarizedMessageCount: previousSummary
+        ? previousSummary.summarizedMessageCount + messages.length
+        : messages.length,
+      updatedAt: new Date().toISOString()
+    },
+    totalTokens
+  };
+}
+
+function toPublicState(state: StoredUserChatState): UserChatState {
+  const { contextSummary: _contextSummary, ...publicState } = state;
+  return publicState;
 }
 
 function sendInvalidUserId(response: express.Response) {
@@ -342,7 +500,7 @@ app.get("/api/history", (request, response) => {
     return;
   }
 
-  response.json(getUserState(userId));
+  response.json(toPublicState(getUserState(userId)));
 });
 
 app.put("/api/history", async (request, response) => {
@@ -355,15 +513,15 @@ app.put("/api/history", async (request, response) => {
 
   const currentState = getUserState(userId);
   if (currentState.messages.length > 0) {
-    response.json(currentState);
+    response.json(toPublicState(currentState));
     return;
   }
 
-  const migratedState = normalizeUserState(request.body?.state);
+  const migratedState = normalizeClientUserState(request.body?.state);
   setUserState(userId, migratedState);
   await enqueuePersist();
 
-  response.json(store.users[userId]);
+  response.json(toPublicState(store.users[userId]));
 });
 
 app.delete("/api/history", async (request, response) => {
@@ -377,7 +535,7 @@ app.delete("/api/history", async (request, response) => {
   delete store.users[userId];
   await enqueuePersist();
 
-  response.json(createEmptyState());
+  response.json(toPublicState(createEmptyState()));
 });
 
 app.post("/api/chat", async (request, response) => {
@@ -409,13 +567,32 @@ app.post("/api/chat", async (request, response) => {
     role: "user",
     content
   };
-  const messages = [...currentState.messages, userMessage];
   const startedAt = performance.now();
+  const { overflowMessages, rawMessages } = splitContextMessages(currentState.messages, userMessage);
+  const summarizedMessageCount = currentState.contextSummary?.summarizedMessageCount ?? 0;
 
   try {
+    let summaryUpdate: SummaryUpdateResult | null = null;
+    let nextSummary = currentState.contextSummary;
+
+    if (overflowMessages.length > summarizedMessageCount) {
+      summaryUpdate = await updateContextSummary(
+        currentState.contextSummary,
+        overflowMessages.slice(summarizedMessageCount)
+      );
+      nextSummary = summaryUpdate.summary;
+    }
+
+    const summaryContent = nextSummary?.content.trim() || "";
+    const hiddenSummaryUsed = Boolean(nextSummary);
+    const completionMessages = toCompletionMessages(
+      rawMessages,
+      summaryContent ? `Hidden conversation summary:\n${summaryContent}` : undefined
+    );
+
     const completion = await client.chat.completions.create({
       model,
-      messages: toCompletionMessages(messages),
+      messages: completionMessages,
       stream: false,
       thinking: {
         type: "disabled"
@@ -432,7 +609,9 @@ app.post("/api/chat", async (request, response) => {
     const promptTokens = completion.usage?.prompt_tokens ?? null;
     const completionTokens = completion.usage?.completion_tokens ?? null;
     const totalTokens = completion.usage?.total_tokens ?? null;
+    const summaryTokens = summaryUpdate?.totalTokens ?? null;
     const inputTokens =
+      !hiddenSummaryUsed &&
       currentState.contextTokensExact &&
       typeof promptTokens === "number" &&
       typeof currentState.contextTokens === "number"
@@ -465,25 +644,28 @@ app.post("/api/chat", async (request, response) => {
       ...userMessage,
       inputTokens
     };
-    const nextState: UserChatState = {
+    const nextState: StoredUserChatState = {
       ...currentState,
       messages: [...currentState.messages, userMessageWithTokens, assistantMessage],
+      contextSummary: nextSummary ?? currentState.contextSummary,
       contextTokens:
         typeof meta.contextTokens === "number" ? meta.contextTokens : currentState.contextTokens,
       contextTokensExact: typeof meta.contextTokens === "number",
       conversationTokens:
-        typeof totalTokens === "number"
-          ? currentState.conversationTokens + totalTokens
-          : currentState.conversationTokens,
+        currentState.conversationTokens +
+        (typeof totalTokens === "number" ? totalTokens : 0) +
+        (typeof summaryTokens === "number" ? summaryTokens : 0),
       conversationTokensExact:
-        currentState.conversationTokensExact && typeof totalTokens === "number",
+        currentState.conversationTokensExact &&
+        typeof totalTokens === "number" &&
+        (summaryUpdate === null || typeof summaryTokens === "number"),
       contextWindowTokens: meta.contextWindowTokens
     };
 
     setUserState(userId, nextState);
     await enqueuePersist();
 
-    response.json(store.users[userId]);
+    response.json(toPublicState(store.users[userId]));
   } catch (error) {
     const message = error instanceof Error ? error.message : "Unknown DeepSeek API error.";
 
