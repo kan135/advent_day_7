@@ -1,7 +1,15 @@
-import { Send, Trash2 } from "lucide-react";
-import { FormEvent, KeyboardEvent, useEffect, useRef, useState } from "react";
+import { Paperclip, Send, Trash2, X } from "lucide-react";
+import { ChangeEvent, FormEvent, KeyboardEvent, useEffect, useRef, useState } from "react";
 
 type Role = "user" | "assistant";
+
+type UiAttachment = {
+  id: string;
+  name: string;
+  mimeType: string;
+  size: number;
+  text: string;
+};
 
 type ResponseMeta = {
   latencyMs: number;
@@ -17,6 +25,7 @@ type UiMessage = {
   id: string;
   role: Role;
   content: string;
+  attachments?: UiAttachment[];
   inputTokens?: number | null;
   meta?: ResponseMeta;
 };
@@ -40,6 +49,54 @@ type StoredChatState = {
 const LEGACY_STORAGE_KEY = "deepseek-telegram-chat:messages";
 const USER_ID_STORAGE_KEY = "deepseek-telegram-chat:user-id";
 const DEFAULT_CONTEXT_WINDOW_TOKENS = 1_000_000;
+const ALLOWED_ATTACHMENT_EXTENSIONS = new Set([
+  "txt",
+  "md",
+  "markdown",
+  "json",
+  "csv",
+  "log",
+  "ts",
+  "tsx",
+  "js",
+  "jsx",
+  "css",
+  "html",
+  "xml",
+  "yaml",
+  "yml",
+  "sql",
+  "py",
+  "java",
+  "kt",
+  "go",
+  "rs",
+  "sh"
+]);
+const ATTACHMENT_ACCEPT = [
+  ".txt",
+  ".md",
+  ".markdown",
+  ".json",
+  ".csv",
+  ".log",
+  ".ts",
+  ".tsx",
+  ".js",
+  ".jsx",
+  ".css",
+  ".html",
+  ".xml",
+  ".yaml",
+  ".yml",
+  ".sql",
+  ".py",
+  ".java",
+  ".kt",
+  ".go",
+  ".rs",
+  ".sh"
+].join(",");
 
 function createId() {
   return `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
@@ -76,6 +133,28 @@ function isUiMessage(message: unknown): message is UiMessage {
     (candidate.role === "user" || candidate.role === "assistant") &&
     typeof candidate.content === "string"
   );
+}
+
+function isSupportedAttachmentName(name: string) {
+  const dotIndex = name.lastIndexOf(".");
+
+  if (dotIndex < 0 || dotIndex === name.length - 1) {
+    return false;
+  }
+
+  return ALLOWED_ATTACHMENT_EXTENSIONS.has(name.slice(dotIndex + 1).toLowerCase());
+}
+
+function formatAttachmentSize(size: number) {
+  if (size < 1024) {
+    return `${size} B`;
+  }
+
+  return `${(size / 1024).toFixed(size >= 10 * 1024 ? 0 : 1)} KiB`;
+}
+
+function inferAttachmentMimeType(file: File) {
+  return file.type.trim() || "text/plain";
 }
 
 function deriveContextTokensInfo(messages: UiMessage[]) {
@@ -259,11 +338,14 @@ export default function App() {
   );
   const [model, setModel] = useState("deepseek-v4-flash");
   const [draft, setDraft] = useState("");
+  const [selectedAttachment, setSelectedAttachment] = useState<UiAttachment | null>(null);
   const [isSending, setIsSending] = useState(false);
   const [isLoadingHistory, setIsLoadingHistory] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const endRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
+  const attachmentInputRef = useRef<HTMLInputElement | null>(null);
+  const attachmentSelectionIdRef = useRef(0);
 
   const hasMessages = messages.length > 0;
   const isBusy = isSending || isLoadingHistory;
@@ -357,21 +439,83 @@ export default function App() {
     endRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
   }, [messages, isSending, isLoadingHistory]);
 
+  async function handleAttachmentChange(event: ChangeEvent<HTMLInputElement>) {
+    const input = event.currentTarget;
+    const file = input.files?.[0] ?? null;
+    const requestId = attachmentSelectionIdRef.current + 1;
+    attachmentSelectionIdRef.current = requestId;
+
+    input.value = "";
+
+    if (!file || isBusy) {
+      return;
+    }
+
+    if (!isSupportedAttachmentName(file.name)) {
+      setError("Поддерживается только один текстовый файл с разрешенным расширением.");
+      return;
+    }
+
+    try {
+      const text = await file.text();
+
+      if (attachmentSelectionIdRef.current !== requestId) {
+        return;
+      }
+
+      if (!text.length) {
+        setError("Файл не должен быть пустым.");
+        return;
+      }
+
+      setError(null);
+      setSelectedAttachment({
+        id: createId(),
+        name: file.name,
+        mimeType: inferAttachmentMimeType(file),
+        size: file.size,
+        text
+      });
+    } catch {
+      setError("Не удалось прочитать выбранный файл.");
+    }
+  }
+
+  function openAttachmentPicker() {
+    if (isBusy) {
+      return;
+    }
+
+    attachmentInputRef.current?.click();
+  }
+
+  function removeSelectedAttachment() {
+    attachmentSelectionIdRef.current += 1;
+    setSelectedAttachment(null);
+    if (attachmentInputRef.current) {
+      attachmentInputRef.current.value = "";
+    }
+  }
+
   async function sendMessage(event?: FormEvent<HTMLFormElement>) {
     event?.preventDefault();
 
     const content = draft.trim();
-    if (!content || isBusy) {
+    const attachment = selectedAttachment;
+
+    if ((!content && !attachment) || isBusy) {
       return;
     }
 
     const userMessage: UiMessage = {
       id: createId(),
       role: "user",
-      content
+      content,
+      attachments: attachment ? [attachment] : undefined
     };
 
     setDraft("");
+    setSelectedAttachment(null);
     setError(null);
     setMessages((current) => [...current, userMessage]);
     setIsSending(true);
@@ -386,7 +530,8 @@ export default function App() {
           },
           body: JSON.stringify({
             userId,
-            content
+            content,
+            attachments: attachment ? [attachment] : []
           })
         },
         "Не удалось получить ответ DeepSeek."
@@ -407,6 +552,7 @@ export default function App() {
       setError(message);
       setMessages((current) => current.filter((messageItem) => messageItem.id !== userMessage.id));
       setDraft(content);
+      setSelectedAttachment(attachment);
       inputRef.current?.focus();
     } finally {
       setIsSending(false);
@@ -519,7 +665,22 @@ export default function App() {
           {messages.map((message) => (
             <article key={message.id} className={`message-row ${message.role}`}>
               <div className="message-bubble">
-                <div className="message-text">{message.content}</div>
+                {message.content && <div className="message-text">{message.content}</div>}
+                {message.attachments?.length ? (
+                  <div className="message-attachments">
+                    {message.attachments.map((attachment) => (
+                      <div
+                        key={attachment.id}
+                        className="attachment-chip attachment-chip--message"
+                        title={`${attachment.name} · ${formatAttachmentSize(attachment.size)}`}
+                      >
+                        <Paperclip size={14} strokeWidth={2.2} />
+                        <span className="attachment-chip-name">{attachment.name}</span>
+                        <span className="attachment-chip-size">{formatAttachmentSize(attachment.size)}</span>
+                      </div>
+                    ))}
+                  </div>
+                ) : null}
                 {message.role === "user" && (
                   <div className="message-meta">{formatUserMeta(message.inputTokens)}</div>
                 )}
@@ -575,25 +736,66 @@ export default function App() {
         </div>
 
         <form className="composer" onSubmit={sendMessage}>
-          <textarea
-            ref={inputRef}
-            value={draft}
-            onChange={(event) => setDraft(event.target.value)}
-            onKeyDown={handleKeyDown}
-            placeholder="Сообщение"
-            rows={1}
+          {selectedAttachment && (
+            <div
+              className="attachment-chip attachment-chip--composer"
+              title={`${selectedAttachment.name} · ${formatAttachmentSize(selectedAttachment.size)}`}
+            >
+              <Paperclip size={14} strokeWidth={2.2} />
+              <span className="attachment-chip-name">{selectedAttachment.name}</span>
+              <span className="attachment-chip-size">{formatAttachmentSize(selectedAttachment.size)}</span>
+              <button
+                className="attachment-chip-remove"
+                type="button"
+                onClick={removeSelectedAttachment}
+                aria-label="Удалить вложение"
+                title="Удалить вложение"
+              >
+                <X size={14} strokeWidth={2.5} />
+              </button>
+            </div>
+          )}
+          <div className="composer-row">
+            <textarea
+              ref={inputRef}
+              value={draft}
+              onChange={(event) => setDraft(event.target.value)}
+              onKeyDown={handleKeyDown}
+              placeholder="Сообщение"
+              rows={1}
+              disabled={isBusy}
+              aria-label="Сообщение"
+            />
+            <button
+              className="icon-button attachment-button"
+              type="button"
+              onClick={openAttachmentPicker}
+              disabled={isBusy}
+              aria-label="Прикрепить файл"
+              title="Прикрепить файл"
+              >
+              <Paperclip size={19} strokeWidth={2.1} />
+            </button>
+            <button
+              className="send-button"
+              type="submit"
+              disabled={(!draft.trim() && !selectedAttachment) || isBusy}
+              aria-label="Отправить сообщение"
+              title="Отправить сообщение"
+            >
+              <Send size={20} strokeWidth={2.3} />
+            </button>
+          </div>
+          <input
+            ref={attachmentInputRef}
+            className="attachment-input"
+            type="file"
+            accept={ATTACHMENT_ACCEPT}
+            onChange={handleAttachmentChange}
             disabled={isBusy}
-            aria-label="Сообщение"
+            tabIndex={-1}
+            aria-hidden="true"
           />
-          <button
-            className="send-button"
-            type="submit"
-            disabled={!draft.trim() || isBusy}
-            aria-label="Отправить сообщение"
-            title="Отправить сообщение"
-          >
-            <Send size={20} strokeWidth={2.3} />
-          </button>
         </form>
       </section>
     </main>

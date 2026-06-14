@@ -8,6 +8,14 @@ import OpenAI from "openai";
 
 type ChatRole = "user" | "assistant";
 
+type Attachment = {
+  id: string;
+  name: string;
+  mimeType: string;
+  size: number;
+  text: string;
+};
+
 type ChatMessage = {
   role: ChatRole;
   content: string;
@@ -25,6 +33,7 @@ type ResponseMeta = {
 
 type StoredMessage = ChatMessage & {
   id: string;
+  attachments?: Attachment[];
   inputTokens?: number | null;
   meta?: ResponseMeta;
 };
@@ -52,6 +61,31 @@ const MODEL_CONTEXT_WINDOWS: Record<string, number> = {
 };
 
 const DEFAULT_CONTEXT_WINDOW_TOKENS = 1_000_000;
+const DEFAULT_REQUEST_BODY_LIMIT = "25mb";
+const ALLOWED_ATTACHMENT_EXTENSIONS = new Set([
+  "txt",
+  "md",
+  "markdown",
+  "json",
+  "csv",
+  "log",
+  "ts",
+  "tsx",
+  "js",
+  "jsx",
+  "css",
+  "html",
+  "xml",
+  "yaml",
+  "yml",
+  "sql",
+  "py",
+  "java",
+  "kt",
+  "go",
+  "rs",
+  "sh"
+]);
 const USER_ID_PATTERN = /^[a-zA-Z0-9_-]{8,128}$/;
 const serverDir = dirname(fileURLToPath(import.meta.url));
 const historyDir = join(serverDir, "data");
@@ -62,9 +96,10 @@ const port = Number(process.env.PORT ?? 3001);
 const model = process.env.DEEPSEEK_MODEL?.trim() || "deepseek-v4-flash";
 const apiKey = process.env.DEEPSEEK_API_KEY;
 const contextWindowTokens = MODEL_CONTEXT_WINDOWS[model] ?? null;
+const requestBodyLimit = process.env.REQUEST_BODY_LIMIT?.trim() || DEFAULT_REQUEST_BODY_LIMIT;
 
 app.use(cors());
-app.use(express.json({ limit: "1mb" }));
+app.use(express.json({ limit: requestBodyLimit }));
 
 const client = apiKey
   ? new OpenAI({
@@ -112,6 +147,106 @@ function normalizeNullableNumber(value: unknown) {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
 }
 
+function isSupportedAttachmentName(name: string) {
+  const dotIndex = name.lastIndexOf(".");
+
+  if (dotIndex < 0 || dotIndex === name.length - 1) {
+    return false;
+  }
+
+  return ALLOWED_ATTACHMENT_EXTENSIONS.has(name.slice(dotIndex + 1).toLowerCase());
+}
+
+function normalizeAttachment(value: unknown): Attachment | null {
+  if (!isRecord(value)) {
+    return null;
+  }
+
+  const id = typeof value.id === "string" ? value.id.trim() : "";
+  const name = typeof value.name === "string" ? value.name.trim() : "";
+  const mimeType = typeof value.mimeType === "string" ? value.mimeType.trim() : "";
+  const size = typeof value.size === "number" && Number.isInteger(value.size) && value.size >= 0
+    ? value.size
+    : null;
+  const text = typeof value.text === "string" ? value.text : null;
+  const actualSize = text ? Buffer.byteLength(text, "utf8") : null;
+
+  if (!id || !name || !mimeType || size === null || text === null || actualSize === null) {
+    return null;
+  }
+
+  if (!isSupportedAttachmentName(name)) {
+    return null;
+  }
+
+  if (text.length === 0) {
+    return null;
+  }
+
+  return {
+    id,
+    name,
+    mimeType,
+    size: actualSize,
+    text
+  };
+}
+
+function normalizeAttachmentList(value: unknown) {
+  if (!Array.isArray(value)) {
+    return [];
+  }
+
+  return value.flatMap((attachment) => {
+    const normalized = normalizeAttachment(attachment);
+    return normalized ? [normalized] : [];
+  }).slice(0, 1);
+}
+
+function validateIncomingAttachments(value: unknown) {
+  if (value === undefined) {
+    return {
+      attachments: [] as Attachment[],
+      error: null as string | null
+    };
+  }
+
+  if (!Array.isArray(value)) {
+    return {
+      attachments: [] as Attachment[],
+      error: "attachments must be an array with at most one text file."
+    };
+  }
+
+  if (value.length > 1) {
+    return {
+      attachments: [] as Attachment[],
+      error: "Only one attachment is allowed per message."
+    };
+  }
+
+  if (value.length === 0) {
+    return {
+      attachments: [] as Attachment[],
+      error: null as string | null
+    };
+  }
+
+  const normalized = normalizeAttachment(value[0]);
+
+  if (!normalized) {
+    return {
+      attachments: [] as Attachment[],
+      error: "Attachment must be a supported non-empty text file."
+    };
+  }
+
+  return {
+    attachments: [normalized],
+    error: null as string | null
+  };
+}
+
 function normalizeMeta(value: unknown): ResponseMeta | undefined {
   if (!isRecord(value)) {
     return undefined;
@@ -129,18 +264,36 @@ function normalizeMeta(value: unknown): ResponseMeta | undefined {
 }
 
 function normalizeStoredMessage(value: unknown): StoredMessage | null {
-  if (!isRecord(value) || !isChatMessage(value)) {
+  if (!isRecord(value)) {
     return null;
   }
 
-  const record = value as Record<string, unknown> & ChatMessage;
+  if (value.role !== "user" && value.role !== "assistant") {
+    return null;
+  }
+
+  if (typeof value.content !== "string") {
+    return null;
+  }
+
+  const content = value.content.trim();
+  const attachments = normalizeAttachmentList(value.attachments);
+
+  if (value.role === "assistant" && !content) {
+    return null;
+  }
+
+  if (value.role === "user" && !content && attachments.length === 0) {
+    return null;
+  }
 
   return {
-    id: typeof record.id === "string" && record.id.trim() ? record.id : createId(),
-    role: record.role,
-    content: record.content.trim(),
-    inputTokens: normalizeNullableNumber(record.inputTokens),
-    meta: normalizeMeta(record.meta)
+    id: typeof value.id === "string" && value.id.trim() ? value.id : createId(),
+    role: value.role,
+    content,
+    attachments: attachments.length > 0 ? attachments : undefined,
+    inputTokens: normalizeNullableNumber(value.inputTokens),
+    meta: normalizeMeta(value.meta)
   };
 }
 
@@ -312,11 +465,35 @@ function setUserState(userId: string, state: UserChatState) {
   };
 }
 
+function formatAttachmentForCompletion(attachment: Attachment) {
+  return [
+    "Attachment metadata:",
+    `- name: ${attachment.name}`,
+    `- mimeType: ${attachment.mimeType}`,
+    `- size: ${attachment.size} bytes`,
+    "Attachment content:",
+    attachment.text
+  ].join("\n");
+}
+
 function toCompletionMessages(messages: StoredMessage[]): ChatMessage[] {
-  return messages.map((message) => ({
-    role: message.role,
-    content: message.content
-  }));
+  return messages.map((message) => {
+    if (message.role !== "user" || !message.attachments?.length) {
+      return {
+        role: message.role,
+        content: message.content
+      };
+    }
+
+    const contentParts = [message.content.trim(), ...message.attachments.map(formatAttachmentForCompletion)].filter(
+      (part) => part.length > 0
+    );
+
+    return {
+      role: message.role,
+      content: contentParts.join("\n\n")
+    };
+  });
 }
 
 function sendInvalidUserId(response: express.Response) {
@@ -383,15 +560,23 @@ app.delete("/api/history", async (request, response) => {
 app.post("/api/chat", async (request, response) => {
   const userId = parseUserId(request.body?.userId);
   const content = typeof request.body?.content === "string" ? request.body.content.trim() : "";
+  const attachmentValidation = validateIncomingAttachments(request.body?.attachments);
 
   if (!userId) {
     sendInvalidUserId(response);
     return;
   }
 
-  if (!content) {
+  if (attachmentValidation.error) {
     response.status(400).json({
-      error: "Request body must include non-empty content."
+      error: attachmentValidation.error
+    });
+    return;
+  }
+
+  if (!content && attachmentValidation.attachments.length === 0) {
+    response.status(400).json({
+      error: "Request body must include text content or one attachment."
     });
     return;
   }
@@ -407,7 +592,8 @@ app.post("/api/chat", async (request, response) => {
   const userMessage: StoredMessage = {
     id: createId(),
     role: "user",
-    content
+    content,
+    attachments: attachmentValidation.attachments.length > 0 ? attachmentValidation.attachments : undefined
   };
   const messages = [...currentState.messages, userMessage];
   const startedAt = performance.now();
