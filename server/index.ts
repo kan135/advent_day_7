@@ -1119,6 +1119,23 @@ app.delete("/api/memory/working", async (request, response) => {
   });
 });
 
+app.delete("/api/memory/long-term", async (request, response) => {
+  const userId = parseUserId(request.query.userId);
+
+  if (!userId) {
+    sendInvalidUserId(response);
+    return;
+  }
+
+  longTermMemoryStore.users[userId] = createEmptyLongTermMemoryState();
+  await enqueueLongTermMemoryPersist();
+
+  const state = getUserState(userId);
+  response.json({
+    ...buildChatSnapshot(userId, state)
+  });
+});
+
 app.post("/api/chat", async (request, response) => {
   const userId = parseUserId(request.body?.userId);
   const content = typeof request.body?.content === "string" ? request.body.content.trim() : "";

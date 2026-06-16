@@ -345,6 +345,29 @@ function normalizeLongTermMemoryState(value: unknown) {
   };
 }
 
+function hasWorkingMemoryContent(memory: WorkingMemoryState) {
+  return Boolean(
+    memory.title ||
+      memory.goal ||
+      memory.status ||
+      memory.constraints.length ||
+      memory.decisions.length ||
+      memory.taskFacts.length ||
+      memory.relevantFiles.length ||
+      memory.openQuestions.length ||
+      memory.nextSteps.length
+  );
+}
+
+function hasLongTermMemoryContent(memory: LongTermMemoryState) {
+  return Boolean(
+    memory.profileFacts.length ||
+      memory.preferences.length ||
+      memory.decisions.length ||
+      memory.knowledge.length
+  );
+}
+
 function summarizeShortTerm(messages: UiMessage[]): ShortTermMemorySnapshot {
   const latestPreviews = messages.slice(-4).map((message) => ({
     id: message.id,
@@ -854,7 +877,7 @@ export default function App() {
   }
 
   async function clearWorkingMemory() {
-    if (isBusy) {
+    if (isBusy || !hasWorkingMemoryContent(workingMemory)) {
       return;
     }
 
@@ -880,6 +903,49 @@ export default function App() {
 
       setError(message);
     }
+  }
+
+  async function clearLongTermMemory() {
+    if (isBusy || !hasLongTermMemoryContent(longTermMemory)) {
+      return;
+    }
+
+    const confirmed = window.confirm("Сбросить долговременную память профиля?");
+    if (!confirmed) {
+      return;
+    }
+
+    try {
+      const snapshot = await requestJson<StoredChatState>(
+        `/api/memory/long-term?userId=${encodeURIComponent(userId)}`,
+        {
+          method: "DELETE"
+        },
+        "Не удалось сбросить долговременную память."
+      );
+
+      applyChatState(snapshot);
+      setError(null);
+    } catch (caughtError) {
+      const message =
+        caughtError instanceof Error ? caughtError.message : "Не удалось сбросить долговременную память.";
+
+      setError(message);
+    }
+  }
+
+  function resetSelectedMemory() {
+    if (selectedMemoryTab === "shortTerm") {
+      void clearMessages();
+      return;
+    }
+
+    if (selectedMemoryTab === "workingMemory") {
+      void clearWorkingMemory();
+      return;
+    }
+
+    void clearLongTermMemory();
   }
 
   const contextPercent =
@@ -910,6 +976,27 @@ export default function App() {
       icon: BookOpenText
     }
   ];
+  const selectedMemoryReset =
+    selectedMemoryTab === "shortTerm"
+      ? {
+          label: "Сбросить краткосрочную",
+          ariaLabel: "Сбросить краткосрочную память",
+          title: "Сбросить краткосрочную память",
+          disabled: isBusy || !hasMessages
+        }
+      : selectedMemoryTab === "workingMemory"
+        ? {
+            label: "Сбросить рабочую",
+            ariaLabel: "Сбросить рабочую память",
+            title: "Сбросить рабочую память",
+            disabled: isBusy || !hasWorkingMemoryContent(workingMemory)
+          }
+        : {
+            label: "Сбросить долговременную",
+            ariaLabel: "Сбросить долговременную память",
+            title: "Сбросить долговременную память",
+            disabled: isBusy || !hasLongTermMemoryContent(longTermMemory)
+          };
 
   return (
     <main className="app-shell">
@@ -1103,13 +1190,13 @@ export default function App() {
             <button
               className="memory-reset-button"
               type="button"
-              onClick={clearWorkingMemory}
-              disabled={isBusy}
-              aria-label="Сбросить рабочую память"
-              title="Сбросить рабочую память"
+              onClick={resetSelectedMemory}
+              disabled={selectedMemoryReset.disabled}
+              aria-label={selectedMemoryReset.ariaLabel}
+              title={selectedMemoryReset.title}
             >
               <RefreshCw size={15} strokeWidth={2.2} />
-              <span>Сбросить рабочую</span>
+              <span>{selectedMemoryReset.label}</span>
             </button>
           </header>
 
