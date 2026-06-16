@@ -1,4 +1,4 @@
-import { Paperclip, Send, Trash2, X } from "lucide-react";
+import { Briefcase, BookOpenText, Clock3, Paperclip, RefreshCw, Send, Trash2, X } from "lucide-react";
 import { ChangeEvent, FormEvent, KeyboardEvent, useEffect, useRef, useState } from "react";
 
 type Role = "user" | "assistant";
@@ -19,6 +19,48 @@ type ResponseMeta = {
   contextTokens: number | null;
   contextWindowTokens: number | null;
   model: string;
+};
+
+type WorkingMemoryState = {
+  title: string;
+  goal: string;
+  status: string;
+  constraints: string[];
+  decisions: string[];
+  taskFacts: string[];
+  relevantFiles: string[];
+  openQuestions: string[];
+  nextSteps: string[];
+  updatedAt: string;
+};
+
+type LongTermMemoryState = {
+  profileFacts: string[];
+  preferences: string[];
+  decisions: string[];
+  knowledge: string[];
+  updatedAt: string;
+};
+
+type ShortTermPreview = {
+  id: string;
+  role: Role;
+  content: string;
+  attachmentNames: string[];
+};
+
+type ShortTermMemorySnapshot = {
+  messageCount: number;
+  userMessageCount: number;
+  assistantMessageCount: number;
+  latestPreviews: ShortTermPreview[];
+  updatedAt: string;
+};
+
+type MemorySnapshot = {
+  shortTerm: ShortTermMemorySnapshot;
+  workingMemory: WorkingMemoryState;
+  longTermMemory: LongTermMemoryState;
 };
 
 type UiMessage = {
@@ -42,9 +84,15 @@ type StoredChatState = {
   contextTokensExact: boolean;
   conversationTokens: number;
   conversationTokensExact: boolean;
+  memoryTokens: number;
+  memoryTokensExact: boolean;
   contextWindowTokens: number | null;
   updatedAt?: string;
+  memory?: MemorySnapshot;
+  memoryUpdateError?: string | null;
 };
+
+type MemoryTab = "shortTerm" | "workingMemory" | "longTermMemory";
 
 const LEGACY_STORAGE_KEY = "deepseek-telegram-chat:messages";
 const USER_ID_STORAGE_KEY = "deepseek-telegram-chat:user-id";
@@ -97,6 +145,31 @@ const ATTACHMENT_ACCEPT = [
   ".rs",
   ".sh"
 ].join(",");
+
+function createEmptyWorkingMemoryState(): WorkingMemoryState {
+  return {
+    title: "",
+    goal: "",
+    status: "",
+    constraints: [],
+    decisions: [],
+    taskFacts: [],
+    relevantFiles: [],
+    openQuestions: [],
+    nextSteps: [],
+    updatedAt: ""
+  };
+}
+
+function createEmptyLongTermMemoryState(): LongTermMemoryState {
+  return {
+    profileFacts: [],
+    preferences: [],
+    decisions: [],
+    knowledge: [],
+    updatedAt: ""
+  };
+}
 
 function createId() {
   return `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
@@ -211,6 +284,142 @@ function deriveConversationTokens(messages: UiMessage[]) {
   };
 }
 
+function normalizeStringList(value: unknown) {
+  if (!Array.isArray(value)) {
+    return [];
+  }
+
+  const result: string[] = [];
+
+  for (const entry of value) {
+    if (typeof entry !== "string") {
+      continue;
+    }
+
+    const normalized = entry.trim();
+
+    if (!normalized || result.includes(normalized)) {
+      continue;
+    }
+
+    result.push(normalized);
+  }
+
+  return result;
+}
+
+function normalizeWorkingMemoryState(value: unknown) {
+  if (!value || typeof value !== "object") {
+    return createEmptyWorkingMemoryState();
+  }
+
+  const candidate = value as Partial<WorkingMemoryState>;
+
+  return {
+    title: typeof candidate.title === "string" ? candidate.title.trim() : "",
+    goal: typeof candidate.goal === "string" ? candidate.goal.trim() : "",
+    status: typeof candidate.status === "string" ? candidate.status.trim() : "",
+    constraints: normalizeStringList(candidate.constraints),
+    decisions: normalizeStringList(candidate.decisions),
+    taskFacts: normalizeStringList(candidate.taskFacts),
+    relevantFiles: normalizeStringList(candidate.relevantFiles),
+    openQuestions: normalizeStringList(candidate.openQuestions),
+    nextSteps: normalizeStringList(candidate.nextSteps),
+    updatedAt: typeof candidate.updatedAt === "string" ? candidate.updatedAt : ""
+  };
+}
+
+function normalizeLongTermMemoryState(value: unknown) {
+  if (!value || typeof value !== "object") {
+    return createEmptyLongTermMemoryState();
+  }
+
+  const candidate = value as Partial<LongTermMemoryState>;
+
+  return {
+    profileFacts: normalizeStringList(candidate.profileFacts),
+    preferences: normalizeStringList(candidate.preferences),
+    decisions: normalizeStringList(candidate.decisions),
+    knowledge: normalizeStringList(candidate.knowledge),
+    updatedAt: typeof candidate.updatedAt === "string" ? candidate.updatedAt : ""
+  };
+}
+
+function summarizeShortTerm(messages: UiMessage[]): ShortTermMemorySnapshot {
+  const latestPreviews = messages.slice(-4).map((message) => ({
+    id: message.id,
+    role: message.role,
+    content: message.content.trim().slice(0, 180),
+    attachmentNames: message.attachments?.map((attachment) => attachment.name) ?? []
+  }));
+
+  return {
+    messageCount: messages.length,
+    userMessageCount: messages.filter((message) => message.role === "user").length,
+    assistantMessageCount: messages.filter((message) => message.role === "assistant").length,
+    latestPreviews,
+    updatedAt: new Date().toISOString()
+  };
+}
+
+function normalizeMemorySnapshot(value: unknown): MemorySnapshot {
+  if (!value || typeof value !== "object") {
+    return {
+      shortTerm: summarizeShortTerm([]),
+      workingMemory: createEmptyWorkingMemoryState(),
+      longTermMemory: createEmptyLongTermMemoryState()
+    };
+  }
+
+  const candidate = value as Partial<MemorySnapshot>;
+
+  return {
+    shortTerm:
+      candidate.shortTerm && typeof candidate.shortTerm === "object"
+        ? {
+            messageCount:
+              typeof candidate.shortTerm.messageCount === "number" ? candidate.shortTerm.messageCount : 0,
+            userMessageCount:
+              typeof candidate.shortTerm.userMessageCount === "number"
+                ? candidate.shortTerm.userMessageCount
+                : 0,
+            assistantMessageCount:
+              typeof candidate.shortTerm.assistantMessageCount === "number"
+                ? candidate.shortTerm.assistantMessageCount
+                : 0,
+            latestPreviews: Array.isArray(candidate.shortTerm.latestPreviews)
+              ? candidate.shortTerm.latestPreviews.flatMap((preview) => {
+                  if (!preview || typeof preview !== "object") {
+                    return [];
+                  }
+
+                  const current = preview as Partial<ShortTermPreview>;
+                  const id = typeof current.id === "string" ? current.id : "";
+                  const role = current.role === "assistant" || current.role === "user" ? current.role : null;
+                  const content = typeof current.content === "string" ? current.content : "";
+
+                  if (!id || !role) {
+                    return [];
+                  }
+
+                  return [
+                    {
+                      id,
+                      role,
+                      content,
+                      attachmentNames: normalizeStringList(current.attachmentNames)
+                    }
+                  ];
+                })
+              : [],
+            updatedAt: typeof candidate.shortTerm.updatedAt === "string" ? candidate.shortTerm.updatedAt : ""
+          }
+        : summarizeShortTerm([]),
+    workingMemory: normalizeWorkingMemoryState(candidate.workingMemory),
+    longTermMemory: normalizeLongTermMemoryState(candidate.longTermMemory)
+  };
+}
+
 function loadLegacyStoredState(): StoredChatState | null {
   try {
     const raw = localStorage.getItem(LEGACY_STORAGE_KEY);
@@ -242,6 +451,8 @@ function loadLegacyStoredState(): StoredChatState | null {
             : derivedContextTokens.contextTokensExact,
         conversationTokens: conversationTokensInfo.conversationTokens,
         conversationTokensExact: conversationTokensInfo.conversationTokensExact,
+        memoryTokens: 0,
+        memoryTokensExact: true,
         contextWindowTokens
       };
     }
@@ -256,6 +467,8 @@ function loadLegacyStoredState(): StoredChatState | null {
       contextTokensExact: derivedContextTokens.contextTokensExact,
       conversationTokens: conversationTokensInfo.conversationTokens,
       conversationTokensExact: conversationTokensInfo.conversationTokensExact,
+      memoryTokens: 0,
+      memoryTokensExact: true,
       contextWindowTokens: DEFAULT_CONTEXT_WINDOW_TOKENS
     };
   } catch {
@@ -333,9 +546,18 @@ export default function App() {
   const [contextTokensExact, setContextTokensExact] = useState(true);
   const [conversationTokens, setConversationTokens] = useState(0);
   const [conversationTokensExact, setConversationTokensExact] = useState(true);
+  const [memoryTokens, setMemoryTokens] = useState(0);
+  const [memoryTokensExact, setMemoryTokensExact] = useState(true);
   const [contextWindowTokens, setContextWindowTokens] = useState<number | null>(
     DEFAULT_CONTEXT_WINDOW_TOKENS
   );
+  const [shortTermMemory, setShortTermMemory] = useState<ShortTermMemorySnapshot>(() =>
+    summarizeShortTerm([])
+  );
+  const [workingMemory, setWorkingMemory] = useState<WorkingMemoryState>(createEmptyWorkingMemoryState);
+  const [longTermMemory, setLongTermMemory] = useState<LongTermMemoryState>(createEmptyLongTermMemoryState);
+  const [memoryUpdateError, setMemoryUpdateError] = useState<string | null>(null);
+  const [selectedMemoryTab, setSelectedMemoryTab] = useState<MemoryTab>("shortTerm");
   const [model, setModel] = useState("deepseek-v4-flash");
   const [draft, setDraft] = useState("");
   const [selectedAttachment, setSelectedAttachment] = useState<UiAttachment | null>(null);
@@ -356,7 +578,21 @@ export default function App() {
     setContextTokensExact(state.contextTokensExact);
     setConversationTokens(state.conversationTokens);
     setConversationTokensExact(state.conversationTokensExact);
+    setMemoryTokens(state.memoryTokens);
+    setMemoryTokensExact(state.memoryTokensExact);
     setContextWindowTokens(state.contextWindowTokens);
+
+    if (state.memory) {
+      setShortTermMemory(state.memory.shortTerm);
+      setWorkingMemory(normalizeWorkingMemoryState(state.memory.workingMemory));
+      setLongTermMemory(normalizeLongTermMemoryState(state.memory.longTermMemory));
+    } else {
+      setShortTermMemory(summarizeShortTerm(state.messages));
+    }
+
+    if ("memoryUpdateError" in state) {
+      setMemoryUpdateError(state.memoryUpdateError ?? null);
+    }
   }
 
   useEffect(() => {
@@ -582,6 +818,8 @@ export default function App() {
       contextTokensExact,
       conversationTokens,
       conversationTokensExact,
+      memoryTokens,
+      memoryTokensExact,
       contextWindowTokens
     };
 
@@ -590,6 +828,8 @@ export default function App() {
     setContextTokensExact(true);
     setConversationTokens(0);
     setConversationTokensExact(true);
+    setMemoryTokens(0);
+    setMemoryTokensExact(true);
     setError(null);
 
     try {
@@ -613,6 +853,35 @@ export default function App() {
     }
   }
 
+  async function clearWorkingMemory() {
+    if (isBusy) {
+      return;
+    }
+
+    const confirmed = window.confirm("Сбросить рабочую память текущей задачи?");
+    if (!confirmed) {
+      return;
+    }
+
+    try {
+      const snapshot = await requestJson<StoredChatState>(
+        `/api/memory/working?userId=${encodeURIComponent(userId)}`,
+        {
+          method: "DELETE"
+        },
+        "Не удалось сбросить рабочую память."
+      );
+
+      applyChatState(snapshot);
+      setError(null);
+    } catch (caughtError) {
+      const message =
+        caughtError instanceof Error ? caughtError.message : "Не удалось сбросить рабочую память.";
+
+      setError(message);
+    }
+  }
+
   const contextPercent =
     contextWindowTokens && contextWindowTokens > 0
       ? Math.min(100, Math.round((contextTokens / contextWindowTokens) * 100))
@@ -624,180 +893,458 @@ export default function App() {
       ? "лимит контекста: н/д"
       : `${contextPercent}% · ${formatNumber(contextTokens)}/${formatNumber(contextWindowTokens)}`;
 
+  const memoryTabButtons = [
+    {
+      id: "shortTerm" as const,
+      label: "Краткосрочная",
+      icon: Clock3
+    },
+    {
+      id: "workingMemory" as const,
+      label: "Рабочая",
+      icon: Briefcase
+    },
+    {
+      id: "longTermMemory" as const,
+      label: "Долговременная",
+      icon: BookOpenText
+    }
+  ];
+
   return (
     <main className="app-shell">
-      <section className="chat-panel" aria-label="DeepSeek chat">
-        <header className="chat-header">
-          <div className="chat-avatar" aria-hidden="true">
-            D
-          </div>
-          <div className="chat-title">
-            <h1>DeepSeek</h1>
-            <span>{isLoadingHistory ? "загрузка истории..." : isSending ? "печатает..." : "API chat"}</span>
-          </div>
-          <button
-            className="icon-button"
-            type="button"
-            onClick={clearMessages}
-            disabled={!hasMessages || isBusy}
-            aria-label="Очистить сообщения"
-            title="Очистить сообщения"
-          >
-            <Trash2 size={19} strokeWidth={2.1} />
-          </button>
-        </header>
-
-        <div className="message-list" aria-live="polite">
-          {!hasMessages && !isLoadingHistory && (
-            <div className="empty-state">
-              <div className="empty-title">Новый чат</div>
-              <div className="empty-copy">Спросите DeepSeek о чем угодно.</div>
+      <div className="workspace">
+        <section className="chat-panel" aria-label="DeepSeek chat">
+          <header className="chat-header">
+            <div className="chat-avatar" aria-hidden="true">
+              D
             </div>
-          )}
-
-          {isLoadingHistory && (
-            <div className="empty-state">
-              <div className="empty-title">Загрузка истории</div>
-              <div className="empty-copy">Поднимаем сохраненный диалог.</div>
+            <div className="chat-title">
+              <h1>DeepSeek</h1>
+              <span>{isLoadingHistory ? "загрузка истории..." : isSending ? "печатает..." : "API chat"}</span>
             </div>
-          )}
-
-          {messages.map((message) => (
-            <article key={message.id} className={`message-row ${message.role}`}>
-              <div className="message-bubble">
-                {message.content && <div className="message-text">{message.content}</div>}
-                {message.attachments?.length ? (
-                  <div className="message-attachments">
-                    {message.attachments.map((attachment) => (
-                      <div
-                        key={attachment.id}
-                        className="attachment-chip attachment-chip--message"
-                        title={`${attachment.name} · ${formatAttachmentSize(attachment.size)}`}
-                      >
-                        <Paperclip size={14} strokeWidth={2.2} />
-                        <span className="attachment-chip-name">{attachment.name}</span>
-                        <span className="attachment-chip-size">{formatAttachmentSize(attachment.size)}</span>
-                      </div>
-                    ))}
-                  </div>
-                ) : null}
-                {message.role === "user" && (
-                  <div className="message-meta">{formatUserMeta(message.inputTokens)}</div>
-                )}
-                {message.role === "assistant" && message.meta && (
-                  <div className="message-meta" title={`Модель: ${message.meta.model}`}>
-                    {formatAssistantMeta(message.meta)}
-                  </div>
-                )}
-              </div>
-            </article>
-          ))}
-
-          {isSending && (
-            <article className="message-row assistant">
-              <div className="message-bubble typing-bubble" aria-label="DeepSeek отвечает">
-                <span />
-                <span />
-                <span />
-              </div>
-            </article>
-          )}
-
-          <div ref={endRef} />
-        </div>
-
-        {error && (
-          <div className="error-bar" role="alert">
-            {error}
-          </div>
-        )}
-
-        <div className="context-meter" aria-label="Заполнение контекста">
-          <div className="context-meter-row">
-            <span>Контекст</span>
-            <span title={`Модель: ${model}`}>
-              {contextTokensExact ? contextLabel : "точные токены: н/д"}
-            </span>
-          </div>
-          <div className="context-meter-total">
-            {conversationTokensExact
-              ? `Потрачено в диалоге: ${formatNumber(conversationTokens)} ток`
-              : `Потрачено в диалоге: ${formatNumber(conversationTokens)}+ ток`}
-          </div>
-          <div
-            className="context-meter-track"
-            role="progressbar"
-            aria-valuemin={0}
-            aria-valuemax={contextWindowTokens ?? undefined}
-            aria-valuenow={contextWindowTokens ? contextTokens : undefined}
-          >
-            <div className="context-meter-fill" style={{ width: contextFillWidth }} />
-          </div>
-        </div>
-
-        <form className="composer" onSubmit={sendMessage}>
-          {selectedAttachment && (
-            <div
-              className="attachment-chip attachment-chip--composer"
-              title={`${selectedAttachment.name} · ${formatAttachmentSize(selectedAttachment.size)}`}
+            <button
+              className="icon-button"
+              type="button"
+              onClick={clearMessages}
+              disabled={!hasMessages || isBusy}
+              aria-label="Очистить сообщения"
+              title="Очистить сообщения"
             >
-              <Paperclip size={14} strokeWidth={2.2} />
-              <span className="attachment-chip-name">{selectedAttachment.name}</span>
-              <span className="attachment-chip-size">{formatAttachmentSize(selectedAttachment.size)}</span>
-              <button
-                className="attachment-chip-remove"
-                type="button"
-                onClick={removeSelectedAttachment}
-                aria-label="Удалить вложение"
-                title="Удалить вложение"
+              <Trash2 size={19} strokeWidth={2.1} />
+            </button>
+          </header>
+
+          <div className="message-list" aria-live="polite">
+            {!hasMessages && !isLoadingHistory && (
+              <div className="empty-state">
+                <div className="empty-title">Новый чат</div>
+                <div className="empty-copy">Спросите DeepSeek о чем угодно.</div>
+              </div>
+            )}
+
+            {isLoadingHistory && (
+              <div className="empty-state">
+                <div className="empty-title">Загрузка истории</div>
+                <div className="empty-copy">Поднимаем сохраненный диалог.</div>
+              </div>
+            )}
+
+            {messages.map((message) => (
+              <article key={message.id} className={`message-row ${message.role}`}>
+                <div className="message-bubble">
+                  {message.content && <div className="message-text">{message.content}</div>}
+                  {message.attachments?.length ? (
+                    <div className="message-attachments">
+                      {message.attachments.map((attachment) => (
+                        <div
+                          key={attachment.id}
+                          className="attachment-chip attachment-chip--message"
+                          title={`${attachment.name} · ${formatAttachmentSize(attachment.size)}`}
+                        >
+                          <Paperclip size={14} strokeWidth={2.2} />
+                          <span className="attachment-chip-name">{attachment.name}</span>
+                          <span className="attachment-chip-size">{formatAttachmentSize(attachment.size)}</span>
+                        </div>
+                      ))}
+                    </div>
+                  ) : null}
+                  {message.role === "user" && (
+                    <div className="message-meta">{formatUserMeta(message.inputTokens)}</div>
+                  )}
+                  {message.role === "assistant" && message.meta && (
+                    <div className="message-meta" title={`Модель: ${message.meta.model}`}>
+                      {formatAssistantMeta(message.meta)}
+                    </div>
+                  )}
+                </div>
+              </article>
+            ))}
+
+            {isSending && (
+              <article className="message-row assistant">
+                <div className="message-bubble typing-bubble" aria-label="DeepSeek отвечает">
+                  <span />
+                  <span />
+                  <span />
+                </div>
+              </article>
+            )}
+
+            <div ref={endRef} />
+          </div>
+
+          {error && (
+            <div className="error-bar" role="alert">
+              {error}
+            </div>
+          )}
+
+          <div className="context-meter" aria-label="Заполнение контекста">
+            <div className="context-meter-row">
+              <span>Контекст</span>
+              <span title={`Модель: ${model}`}>
+                {contextTokensExact ? contextLabel : "точные токены: н/д"}
+              </span>
+            </div>
+            <div className="context-meter-total">
+              {conversationTokensExact
+                ? `Потрачено в диалоге: ${formatNumber(conversationTokens)} ток`
+                : `Потрачено в диалоге: ${formatNumber(conversationTokens)}+ ток`}
+            </div>
+            {(memoryTokens > 0 || !memoryTokensExact) && (
+              <div className="context-meter-total context-meter-total--secondary">
+                {memoryTokensExact
+                  ? `Фоновая память: ${formatNumber(memoryTokens)} ток`
+                  : `Фоновая память: ${formatNumber(memoryTokens)}+ ток`}
+              </div>
+            )}
+            <div
+              className="context-meter-track"
+              role="progressbar"
+              aria-valuemin={0}
+              aria-valuemax={contextWindowTokens ?? undefined}
+              aria-valuenow={contextWindowTokens ? contextTokens : undefined}
+            >
+              <div className="context-meter-fill" style={{ width: contextFillWidth }} />
+            </div>
+          </div>
+
+          <form className="composer" onSubmit={sendMessage}>
+            {selectedAttachment && (
+              <div
+                className="attachment-chip attachment-chip--composer"
+                title={`${selectedAttachment.name} · ${formatAttachmentSize(selectedAttachment.size)}`}
               >
-                <X size={14} strokeWidth={2.5} />
+                <Paperclip size={14} strokeWidth={2.2} />
+                <span className="attachment-chip-name">{selectedAttachment.name}</span>
+                <span className="attachment-chip-size">{formatAttachmentSize(selectedAttachment.size)}</span>
+                <button
+                  className="attachment-chip-remove"
+                  type="button"
+                  onClick={removeSelectedAttachment}
+                  aria-label="Удалить вложение"
+                  title="Удалить вложение"
+                >
+                  <X size={14} strokeWidth={2.5} />
+                </button>
+              </div>
+            )}
+            <div className="composer-row">
+              <textarea
+                ref={inputRef}
+                value={draft}
+                onChange={(event) => setDraft(event.target.value)}
+                onKeyDown={handleKeyDown}
+                placeholder="Сообщение"
+                rows={1}
+                disabled={isBusy}
+                aria-label="Сообщение"
+              />
+              <button
+                className="icon-button attachment-button"
+                type="button"
+                onClick={openAttachmentPicker}
+                disabled={isBusy}
+                aria-label="Прикрепить файл"
+                title="Прикрепить файл"
+              >
+                <Paperclip size={19} strokeWidth={2.1} />
+              </button>
+              <button
+                className="send-button"
+                type="submit"
+                disabled={(!draft.trim() && !selectedAttachment) || isBusy}
+                aria-label="Отправить сообщение"
+                title="Отправить сообщение"
+              >
+                <Send size={20} strokeWidth={2.3} />
               </button>
             </div>
-          )}
-          <div className="composer-row">
-            <textarea
-              ref={inputRef}
-              value={draft}
-              onChange={(event) => setDraft(event.target.value)}
-              onKeyDown={handleKeyDown}
-              placeholder="Сообщение"
-              rows={1}
+            <input
+              ref={attachmentInputRef}
+              className="attachment-input"
+              type="file"
+              accept={ATTACHMENT_ACCEPT}
+              onChange={handleAttachmentChange}
               disabled={isBusy}
-              aria-label="Сообщение"
+              tabIndex={-1}
+              aria-hidden="true"
             />
+          </form>
+        </section>
+
+        <aside className="memory-panel" aria-label="Memory inspector">
+          <header className="memory-header">
+            <div className="memory-header-copy">
+              <h2>Память</h2>
+              <span>Краткосрочная, рабочая и долговременная память показаны отдельно.</span>
+            </div>
             <button
-              className="icon-button attachment-button"
+              className="memory-reset-button"
               type="button"
-              onClick={openAttachmentPicker}
+              onClick={clearWorkingMemory}
               disabled={isBusy}
-              aria-label="Прикрепить файл"
-              title="Прикрепить файл"
-              >
-              <Paperclip size={19} strokeWidth={2.1} />
-            </button>
-            <button
-              className="send-button"
-              type="submit"
-              disabled={(!draft.trim() && !selectedAttachment) || isBusy}
-              aria-label="Отправить сообщение"
-              title="Отправить сообщение"
+              aria-label="Сбросить рабочую память"
+              title="Сбросить рабочую память"
             >
-              <Send size={20} strokeWidth={2.3} />
+              <RefreshCw size={15} strokeWidth={2.2} />
+              <span>Сбросить рабочую</span>
             </button>
+          </header>
+
+          <div className="memory-tabs" role="tablist" aria-label="Слои памяти">
+            {memoryTabButtons.map((tab) => {
+              const Icon = tab.icon;
+
+              return (
+                <button
+                  key={tab.id}
+                  className={`memory-tab ${selectedMemoryTab === tab.id ? "is-active" : ""}`}
+                  type="button"
+                  role="tab"
+                  aria-selected={selectedMemoryTab === tab.id}
+                  onClick={() => setSelectedMemoryTab(tab.id)}
+                >
+                  <Icon size={14} strokeWidth={2.2} />
+                  <span>{tab.label}</span>
+                </button>
+              );
+            })}
           </div>
-          <input
-            ref={attachmentInputRef}
-            className="attachment-input"
-            type="file"
-            accept={ATTACHMENT_ACCEPT}
-            onChange={handleAttachmentChange}
-            disabled={isBusy}
-            tabIndex={-1}
-            aria-hidden="true"
-          />
-        </form>
-      </section>
+
+          <div className="memory-body">
+            {selectedMemoryTab === "shortTerm" && (
+              <section className="memory-section" aria-label="Краткосрочная память">
+                <div className="memory-stats">
+                  <div>
+                    <span>Сообщения</span>
+                    <strong>{shortTermMemory.messageCount}</strong>
+                  </div>
+                  <div>
+                    <span>Пользователь</span>
+                    <strong>{shortTermMemory.userMessageCount}</strong>
+                  </div>
+                  <div>
+                    <span>Ассистент</span>
+                    <strong>{shortTermMemory.assistantMessageCount}</strong>
+                  </div>
+                </div>
+                <div className="memory-preview-list">
+                  {shortTermMemory.latestPreviews.length > 0 ? (
+                    shortTermMemory.latestPreviews.map((preview) => (
+                      <article key={preview.id} className="memory-preview-item">
+                        <div className="memory-preview-meta">
+                          <span className={`memory-role memory-role--${preview.role}`}>{preview.role}</span>
+                          <span>
+                            {preview.attachmentNames.length > 0
+                              ? preview.attachmentNames.join(", ")
+                              : "без вложений"}
+                          </span>
+                        </div>
+                        <p>{preview.content || "Пустое сообщение"}</p>
+                      </article>
+                    ))
+                  ) : (
+                    <div className="memory-empty">Пока нет короткой истории.</div>
+                  )}
+                </div>
+                <div className="memory-updated">Обновлено: {shortTermMemory.updatedAt || "н/д"}</div>
+              </section>
+            )}
+
+            {selectedMemoryTab === "workingMemory" && (
+              <section className="memory-section" aria-label="Рабочая память">
+                <div className="memory-field">
+                  <span>Название</span>
+                  <strong>{workingMemory.title || "нет"}</strong>
+                </div>
+                <div className="memory-field">
+                  <span>Цель</span>
+                  <p>{workingMemory.goal || "нет"}</p>
+                </div>
+                <div className="memory-field">
+                  <span>Статус</span>
+                  <p>{workingMemory.status || "нет"}</p>
+                </div>
+                <div className="memory-group">
+                  <span>Ограничения</span>
+                  <div className="memory-chip-row">
+                    {workingMemory.constraints.length > 0 ? (
+                      workingMemory.constraints.map((item) => (
+                        <span key={item} className="memory-chip">
+                          {item}
+                        </span>
+                      ))
+                    ) : (
+                      <span className="memory-empty">нет</span>
+                    )}
+                  </div>
+                </div>
+                <div className="memory-group">
+                  <span>Решения</span>
+                  <div className="memory-chip-row">
+                    {workingMemory.decisions.length > 0 ? (
+                      workingMemory.decisions.map((item) => (
+                        <span key={item} className="memory-chip">
+                          {item}
+                        </span>
+                      ))
+                    ) : (
+                      <span className="memory-empty">нет</span>
+                    )}
+                  </div>
+                </div>
+                <div className="memory-group">
+                  <span>Факты задачи</span>
+                  <div className="memory-chip-row">
+                    {workingMemory.taskFacts.length > 0 ? (
+                      workingMemory.taskFacts.map((item) => (
+                        <span key={item} className="memory-chip">
+                          {item}
+                        </span>
+                      ))
+                    ) : (
+                      <span className="memory-empty">нет</span>
+                    )}
+                  </div>
+                </div>
+                <div className="memory-group">
+                  <span>Файлы</span>
+                  <div className="memory-chip-row">
+                    {workingMemory.relevantFiles.length > 0 ? (
+                      workingMemory.relevantFiles.map((item) => (
+                        <span key={item} className="memory-chip">
+                          {item}
+                        </span>
+                      ))
+                    ) : (
+                      <span className="memory-empty">нет</span>
+                    )}
+                  </div>
+                </div>
+                <div className="memory-group">
+                  <span>Открытые вопросы</span>
+                  <div className="memory-chip-row">
+                    {workingMemory.openQuestions.length > 0 ? (
+                      workingMemory.openQuestions.map((item) => (
+                        <span key={item} className="memory-chip">
+                          {item}
+                        </span>
+                      ))
+                    ) : (
+                      <span className="memory-empty">нет</span>
+                    )}
+                  </div>
+                </div>
+                <div className="memory-group">
+                  <span>Следующие шаги</span>
+                  <div className="memory-chip-row">
+                    {workingMemory.nextSteps.length > 0 ? (
+                      workingMemory.nextSteps.map((item) => (
+                        <span key={item} className="memory-chip">
+                          {item}
+                        </span>
+                      ))
+                    ) : (
+                      <span className="memory-empty">нет</span>
+                    )}
+                  </div>
+                </div>
+                <div className="memory-updated">Обновлено: {workingMemory.updatedAt || "н/д"}</div>
+              </section>
+            )}
+
+            {selectedMemoryTab === "longTermMemory" && (
+              <section className="memory-section" aria-label="Долговременная память">
+                <div className="memory-group">
+                  <span>Факты профиля</span>
+                  <div className="memory-chip-row">
+                    {longTermMemory.profileFacts.length > 0 ? (
+                      longTermMemory.profileFacts.map((item) => (
+                        <span key={item} className="memory-chip">
+                          {item}
+                        </span>
+                      ))
+                    ) : (
+                      <span className="memory-empty">нет</span>
+                    )}
+                  </div>
+                </div>
+                <div className="memory-group">
+                  <span>Предпочтения</span>
+                  <div className="memory-chip-row">
+                    {longTermMemory.preferences.length > 0 ? (
+                      longTermMemory.preferences.map((item) => (
+                        <span key={item} className="memory-chip">
+                          {item}
+                        </span>
+                      ))
+                    ) : (
+                      <span className="memory-empty">нет</span>
+                    )}
+                  </div>
+                </div>
+                <div className="memory-group">
+                  <span>Решения</span>
+                  <div className="memory-chip-row">
+                    {longTermMemory.decisions.length > 0 ? (
+                      longTermMemory.decisions.map((item) => (
+                        <span key={item} className="memory-chip">
+                          {item}
+                        </span>
+                      ))
+                    ) : (
+                      <span className="memory-empty">нет</span>
+                    )}
+                  </div>
+                </div>
+                <div className="memory-group">
+                  <span>Знания</span>
+                  <div className="memory-chip-row">
+                    {longTermMemory.knowledge.length > 0 ? (
+                      longTermMemory.knowledge.map((item) => (
+                        <span key={item} className="memory-chip">
+                          {item}
+                        </span>
+                      ))
+                    ) : (
+                      <span className="memory-empty">нет</span>
+                    )}
+                  </div>
+                </div>
+                <div className="memory-updated">Обновлено: {longTermMemory.updatedAt || "н/д"}</div>
+              </section>
+            )}
+          </div>
+
+          {memoryUpdateError && (
+            <div className="memory-error" role="status">
+              Память не обновилась: {memoryUpdateError}
+            </div>
+          )}
+        </aside>
+      </div>
     </main>
   );
 }

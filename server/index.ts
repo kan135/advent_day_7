@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import OpenAI from "openai";
 
 type ChatRole = "user" | "assistant";
+type CompletionRole = ChatRole | "system";
 
 type Attachment = {
   id: string;
@@ -38,19 +39,80 @@ type StoredMessage = ChatMessage & {
   meta?: ResponseMeta;
 };
 
+type WorkingMemoryState = {
+  title: string;
+  goal: string;
+  status: string;
+  constraints: string[];
+  decisions: string[];
+  taskFacts: string[];
+  relevantFiles: string[];
+  openQuestions: string[];
+  nextSteps: string[];
+  updatedAt: string;
+};
+
+type LongTermMemoryState = {
+  profileFacts: string[];
+  preferences: string[];
+  decisions: string[];
+  knowledge: string[];
+  updatedAt: string;
+};
+
 type UserChatState = {
   messages: StoredMessage[];
   contextTokens: number;
   contextTokensExact: boolean;
   conversationTokens: number;
   conversationTokensExact: boolean;
+  memoryTokens: number;
+  memoryTokensExact: boolean;
   contextWindowTokens: number | null;
   updatedAt: string;
 };
 
-type ChatHistoryStore = {
+type PersistedStore<T> = {
   version: 1;
-  users: Record<string, UserChatState>;
+  users: Record<string, T>;
+};
+
+type ShortTermMemorySnapshot = {
+  messageCount: number;
+  userMessageCount: number;
+  assistantMessageCount: number;
+  latestPreviews: Array<{
+    id: string;
+    role: ChatRole;
+    content: string;
+    attachmentNames: string[];
+  }>;
+  updatedAt: string;
+};
+
+type MemorySnapshot = {
+  shortTerm: ShortTermMemorySnapshot;
+  workingMemory: WorkingMemoryState;
+  longTermMemory: LongTermMemoryState;
+};
+
+type ChatSnapshot = UserChatState & {
+  memory: MemorySnapshot;
+  memoryUpdateError?: string | null;
+};
+
+type MemoryClassificationUpdate = {
+  shortTerm?: {
+    notes?: unknown;
+  };
+  workingMemory?: Partial<WorkingMemoryState>;
+  longTermMemory?: Partial<LongTermMemoryState>;
+};
+
+type MemoryClassificationResult = {
+  error: string | null;
+  totalTokens: number | null;
+  totalTokensExact: boolean;
 };
 
 const MODEL_CONTEXT_WINDOWS: Record<string, number> = {
@@ -90,6 +152,8 @@ const USER_ID_PATTERN = /^[a-zA-Z0-9_-]{8,128}$/;
 const serverDir = dirname(fileURLToPath(import.meta.url));
 const historyDir = join(serverDir, "data");
 const historyFile = join(historyDir, "chat-history.json");
+const workingMemoryFile = join(historyDir, "working-memory.json");
+const longTermMemoryFile = join(historyDir, "long-term-memory.json");
 
 const app = express();
 const port = Number(process.env.PORT ?? 3001);
@@ -108,8 +172,12 @@ const client = apiKey
     })
   : null;
 
-let store: ChatHistoryStore = await loadHistoryStore();
+let historyStore: PersistedStore<UserChatState> = await loadHistoryStore();
+let workingMemoryStore: PersistedStore<WorkingMemoryState> = await loadWorkingMemoryStore();
+let longTermMemoryStore: PersistedStore<LongTermMemoryState> = await loadLongTermMemoryStore();
 let writeQueue: Promise<void> = Promise.resolve();
+let workingMemoryWriteQueue: Promise<void> = Promise.resolve();
+let longTermMemoryWriteQueue: Promise<void> = Promise.resolve();
 
 function createId() {
   return `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
@@ -263,6 +331,119 @@ function normalizeMeta(value: unknown): ResponseMeta | undefined {
   };
 }
 
+function normalizeString(value: unknown) {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+function normalizeStringList(value: unknown) {
+  if (!Array.isArray(value)) {
+    return [];
+  }
+
+  const result: string[] = [];
+
+  for (const entry of value) {
+    const normalized = normalizeString(entry);
+
+    if (!normalized || result.includes(normalized)) {
+      continue;
+    }
+
+    result.push(normalized);
+  }
+
+  return result;
+}
+
+function createEmptyWorkingMemoryState(): WorkingMemoryState {
+  return {
+    title: "",
+    goal: "",
+    status: "",
+    constraints: [],
+    decisions: [],
+    taskFacts: [],
+    relevantFiles: [],
+    openQuestions: [],
+    nextSteps: [],
+    updatedAt: new Date().toISOString()
+  };
+}
+
+function createEmptyLongTermMemoryState(): LongTermMemoryState {
+  return {
+    profileFacts: [],
+    preferences: [],
+    decisions: [],
+    knowledge: [],
+    updatedAt: new Date().toISOString()
+  };
+}
+
+function normalizeWorkingMemoryState(value: unknown): WorkingMemoryState {
+  if (!isRecord(value)) {
+    return createEmptyWorkingMemoryState();
+  }
+
+  return {
+    title: normalizeString(value.title),
+    goal: normalizeString(value.goal),
+    status: normalizeString(value.status),
+    constraints: normalizeStringList(value.constraints),
+    decisions: normalizeStringList(value.decisions),
+    taskFacts: normalizeStringList(value.taskFacts),
+    relevantFiles: normalizeStringList(value.relevantFiles),
+    openQuestions: normalizeStringList(value.openQuestions),
+    nextSteps: normalizeStringList(value.nextSteps),
+    updatedAt:
+      typeof value.updatedAt === "string" && value.updatedAt.trim()
+        ? value.updatedAt
+        : new Date().toISOString()
+  };
+}
+
+function normalizeLongTermMemoryState(value: unknown): LongTermMemoryState {
+  if (!isRecord(value)) {
+    return createEmptyLongTermMemoryState();
+  }
+
+  return {
+    profileFacts: normalizeStringList(value.profileFacts),
+    preferences: normalizeStringList(value.preferences),
+    decisions: normalizeStringList(value.decisions),
+    knowledge: normalizeStringList(value.knowledge),
+    updatedAt:
+      typeof value.updatedAt === "string" && value.updatedAt.trim()
+        ? value.updatedAt
+        : new Date().toISOString()
+  };
+}
+
+function normalizePersistedStore<T>(
+  value: unknown,
+  normalizeUserState: (userState: unknown) => T
+): PersistedStore<T> {
+  if (!isRecord(value) || !isRecord(value.users)) {
+    return {
+      version: 1,
+      users: {}
+    };
+  }
+
+  const users: Record<string, T> = {};
+
+  for (const [userId, userState] of Object.entries(value.users)) {
+    if (isValidUserId(userId)) {
+      users[userId] = normalizeUserState(userState);
+    }
+  }
+
+  return {
+    version: 1,
+    users
+  };
+}
+
 function normalizeStoredMessage(value: unknown): StoredMessage | null {
   if (!isRecord(value)) {
     return null;
@@ -358,6 +539,8 @@ function createEmptyState(): UserChatState {
     contextTokensExact: true,
     conversationTokens: 0,
     conversationTokensExact: true,
+    memoryTokens: 0,
+    memoryTokensExact: true,
     contextWindowTokens: contextWindowTokens ?? DEFAULT_CONTEXT_WINDOW_TOKENS,
     updatedAt: new Date().toISOString()
   };
@@ -382,14 +565,25 @@ function normalizeUserState(value: unknown): UserChatState {
       ? value.contextTokensExact
       : derivedContextTokens.contextTokensExact;
   const conversationTokensInfo = deriveConversationTokens(messages);
-  const conversationTokens =
+  const persistedConversationTokens =
     typeof value.conversationTokens === "number" && Number.isFinite(value.conversationTokens)
-      ? value.conversationTokens
-      : conversationTokensInfo.conversationTokens;
-  const conversationTokensExact =
-    typeof value.conversationTokensExact === "boolean"
-      ? value.conversationTokensExact
-      : conversationTokensInfo.conversationTokensExact;
+      ? Math.max(0, value.conversationTokens)
+      : null;
+  const hasPersistedMemoryTokens =
+    typeof value.memoryTokens === "number" && Number.isFinite(value.memoryTokens);
+  const memoryTokens = hasPersistedMemoryTokens
+    ? Math.max(0, value.memoryTokens as number)
+    : Math.max(
+        0,
+        (persistedConversationTokens ?? conversationTokensInfo.conversationTokens) -
+          conversationTokensInfo.conversationTokens
+      );
+  const memoryTokensExact =
+    typeof value.memoryTokensExact === "boolean"
+      ? value.memoryTokensExact
+      : typeof value.conversationTokensExact === "boolean"
+        ? value.conversationTokensExact
+        : true;
   const contextWindow =
     typeof value.contextWindowTokens === "number" && Number.isFinite(value.contextWindowTokens)
       ? value.contextWindowTokens
@@ -399,8 +593,10 @@ function normalizeUserState(value: unknown): UserChatState {
     messages,
     contextTokens,
     contextTokensExact,
-    conversationTokens,
-    conversationTokensExact,
+    conversationTokens: conversationTokensInfo.conversationTokens,
+    conversationTokensExact: conversationTokensInfo.conversationTokensExact,
+    memoryTokens,
+    memoryTokensExact,
     contextWindowTokens: contextWindow,
     updatedAt:
       typeof value.updatedAt === "string" && value.updatedAt.trim()
@@ -409,31 +605,90 @@ function normalizeUserState(value: unknown): UserChatState {
   };
 }
 
-function normalizeStore(value: unknown): ChatHistoryStore {
-  if (!isRecord(value) || !isRecord(value.users)) {
+function hasWorkingMemoryContent(memory: WorkingMemoryState) {
+  return Boolean(
+    memory.title ||
+      memory.goal ||
+      memory.status ||
+      memory.constraints.length ||
+      memory.decisions.length ||
+      memory.taskFacts.length ||
+      memory.relevantFiles.length ||
+      memory.openQuestions.length ||
+      memory.nextSteps.length
+  );
+}
+
+function hasLongTermMemoryContent(memory: LongTermMemoryState) {
+  return Boolean(
+    memory.profileFacts.length ||
+      memory.preferences.length ||
+      memory.decisions.length ||
+      memory.knowledge.length
+  );
+}
+
+function summarizeShortTerm(messages: StoredMessage[], updatedAt: string): ShortTermMemorySnapshot {
+  const latestPreviews = messages.slice(-4).map((message) => ({
+    id: message.id,
+    role: message.role,
+    content: message.content.trim().slice(0, 180),
+    attachmentNames: message.attachments?.map((attachment) => attachment.name) ?? []
+  }));
+
+  return {
+    messageCount: messages.length,
+    userMessageCount: messages.filter((message) => message.role === "user").length,
+    assistantMessageCount: messages.filter((message) => message.role === "assistant").length,
+    latestPreviews,
+    updatedAt
+  };
+}
+
+function buildMemorySnapshot(userId: string, state: UserChatState): MemorySnapshot {
+  return {
+    shortTerm: summarizeShortTerm(state.messages, state.updatedAt),
+    workingMemory: workingMemoryStore.users[userId] ?? createEmptyWorkingMemoryState(),
+    longTermMemory: longTermMemoryStore.users[userId] ?? createEmptyLongTermMemoryState()
+  };
+}
+
+function buildChatSnapshot(userId: string, state: UserChatState, memoryUpdateError?: string | null): ChatSnapshot {
+  return {
+    ...state,
+    memory: buildMemorySnapshot(userId, state),
+    memoryUpdateError: memoryUpdateError ?? null
+  };
+}
+
+async function loadHistoryStore(): Promise<PersistedStore<UserChatState>> {
+  try {
+    const raw = await readFile(historyFile, "utf8");
+    return normalizePersistedStore(JSON.parse(raw), normalizeUserState);
+  } catch {
     return {
       version: 1,
       users: {}
     };
   }
-
-  const users: Record<string, UserChatState> = {};
-  for (const [userId, userState] of Object.entries(value.users)) {
-    if (isValidUserId(userId)) {
-      users[userId] = normalizeUserState(userState);
-    }
-  }
-
-  return {
-    version: 1,
-    users
-  };
 }
 
-async function loadHistoryStore(): Promise<ChatHistoryStore> {
+async function loadWorkingMemoryStore(): Promise<PersistedStore<WorkingMemoryState>> {
   try {
-    const raw = await readFile(historyFile, "utf8");
-    return normalizeStore(JSON.parse(raw));
+    const raw = await readFile(workingMemoryFile, "utf8");
+    return normalizePersistedStore(JSON.parse(raw), normalizeWorkingMemoryState);
+  } catch {
+    return {
+      version: 1,
+      users: {}
+    };
+  }
+}
+
+async function loadLongTermMemoryStore(): Promise<PersistedStore<LongTermMemoryState>> {
+  try {
+    const raw = await readFile(longTermMemoryFile, "utf8");
+    return normalizePersistedStore(JSON.parse(raw), normalizeLongTermMemoryState);
   } catch {
     return {
       version: 1,
@@ -445,21 +700,51 @@ async function loadHistoryStore(): Promise<ChatHistoryStore> {
 async function persistHistoryStore() {
   await mkdir(historyDir, { recursive: true });
   const tmpFile = `${historyFile}.tmp`;
-  await writeFile(tmpFile, `${JSON.stringify(store, null, 2)}\n`, "utf8");
+  await writeFile(tmpFile, `${JSON.stringify(historyStore, null, 2)}\n`, "utf8");
   await rename(tmpFile, historyFile);
 }
 
-function enqueuePersist() {
+async function persistWorkingMemoryStore() {
+  await mkdir(historyDir, { recursive: true });
+  const tmpFile = `${workingMemoryFile}.tmp`;
+  await writeFile(tmpFile, `${JSON.stringify(workingMemoryStore, null, 2)}\n`, "utf8");
+  await rename(tmpFile, workingMemoryFile);
+}
+
+async function persistLongTermMemoryStore() {
+  await mkdir(historyDir, { recursive: true });
+  const tmpFile = `${longTermMemoryFile}.tmp`;
+  await writeFile(tmpFile, `${JSON.stringify(longTermMemoryStore, null, 2)}\n`, "utf8");
+  await rename(tmpFile, longTermMemoryFile);
+}
+
+function enqueueHistoryPersist() {
   writeQueue = writeQueue.then(persistHistoryStore, persistHistoryStore);
   return writeQueue;
 }
 
+function enqueueWorkingMemoryPersist() {
+  workingMemoryWriteQueue = workingMemoryWriteQueue.then(
+    persistWorkingMemoryStore,
+    persistWorkingMemoryStore
+  );
+  return workingMemoryWriteQueue;
+}
+
+function enqueueLongTermMemoryPersist() {
+  longTermMemoryWriteQueue = longTermMemoryWriteQueue.then(
+    persistLongTermMemoryStore,
+    persistLongTermMemoryStore
+  );
+  return longTermMemoryWriteQueue;
+}
+
 function getUserState(userId: string) {
-  return store.users[userId] ?? createEmptyState();
+  return historyStore.users[userId] ?? createEmptyState();
 }
 
 function setUserState(userId: string, state: UserChatState) {
-  store.users[userId] = {
+  historyStore.users[userId] = {
     ...state,
     updatedAt: new Date().toISOString()
   };
@@ -476,7 +761,7 @@ function formatAttachmentForCompletion(attachment: Attachment) {
   ].join("\n");
 }
 
-function toCompletionMessages(messages: StoredMessage[]): ChatMessage[] {
+function toCompletionMessages(messages: StoredMessage[]): Array<{ role: CompletionRole; content: string }> {
   return messages.map((message) => {
     if (message.role !== "user" || !message.attachments?.length) {
       return {
@@ -502,6 +787,242 @@ function sendInvalidUserId(response: express.Response) {
   });
 }
 
+function normalizeMemoryClassificationUpdate(value: unknown): MemoryClassificationUpdate | null {
+  if (!isRecord(value)) {
+    return null;
+  }
+
+  return {
+    shortTerm: isRecord(value.shortTerm)
+      ? {
+          notes: value.shortTerm.notes
+        }
+      : undefined,
+    workingMemory: isRecord(value.workingMemory) ? (value.workingMemory as Partial<WorkingMemoryState>) : undefined,
+    longTermMemory: isRecord(value.longTermMemory)
+      ? (value.longTermMemory as Partial<LongTermMemoryState>)
+      : undefined
+  };
+}
+
+function mergeStringField(existing: string, incoming: unknown) {
+  const normalized = normalizeString(incoming);
+  return normalized ? normalized : existing;
+}
+
+function mergeStringListField(existing: string[], incoming: unknown) {
+  if (!Array.isArray(incoming)) {
+    return existing;
+  }
+
+  const next = [...existing];
+
+  for (const value of normalizeStringList(incoming)) {
+    if (!next.includes(value)) {
+      next.push(value);
+    }
+  }
+
+  return next;
+}
+
+function applyWorkingMemoryUpdate(
+  existing: WorkingMemoryState,
+  patch: Partial<WorkingMemoryState>
+) {
+  const next: WorkingMemoryState = {
+    ...existing,
+    title: mergeStringField(existing.title, patch.title),
+    goal: mergeStringField(existing.goal, patch.goal),
+    status: mergeStringField(existing.status, patch.status),
+    constraints: mergeStringListField(existing.constraints, patch.constraints),
+    decisions: mergeStringListField(existing.decisions, patch.decisions),
+    taskFacts: mergeStringListField(existing.taskFacts, patch.taskFacts),
+    relevantFiles: mergeStringListField(existing.relevantFiles, patch.relevantFiles),
+    openQuestions: mergeStringListField(existing.openQuestions, patch.openQuestions),
+    nextSteps: mergeStringListField(existing.nextSteps, patch.nextSteps),
+    updatedAt: existing.updatedAt
+  };
+
+  const changed =
+    next.title !== existing.title ||
+    next.goal !== existing.goal ||
+    next.status !== existing.status ||
+    next.updatedAt !== existing.updatedAt ||
+    next.constraints.join("\u0000") !== existing.constraints.join("\u0000") ||
+    next.decisions.join("\u0000") !== existing.decisions.join("\u0000") ||
+    next.taskFacts.join("\u0000") !== existing.taskFacts.join("\u0000") ||
+    next.relevantFiles.join("\u0000") !== existing.relevantFiles.join("\u0000") ||
+    next.openQuestions.join("\u0000") !== existing.openQuestions.join("\u0000") ||
+    next.nextSteps.join("\u0000") !== existing.nextSteps.join("\u0000");
+
+  return {
+    state: changed ? { ...next, updatedAt: new Date().toISOString() } : existing,
+    changed
+  };
+}
+
+function applyLongTermMemoryUpdate(existing: LongTermMemoryState, patch: Partial<LongTermMemoryState>) {
+  const next: LongTermMemoryState = {
+    ...existing,
+    profileFacts: mergeStringListField(existing.profileFacts, patch.profileFacts),
+    preferences: mergeStringListField(existing.preferences, patch.preferences),
+    decisions: mergeStringListField(existing.decisions, patch.decisions),
+    knowledge: mergeStringListField(existing.knowledge, patch.knowledge),
+    updatedAt: existing.updatedAt
+  };
+
+  const changed =
+    next.profileFacts.join("\u0000") !== existing.profileFacts.join("\u0000") ||
+    next.preferences.join("\u0000") !== existing.preferences.join("\u0000") ||
+    next.decisions.join("\u0000") !== existing.decisions.join("\u0000") ||
+    next.knowledge.join("\u0000") !== existing.knowledge.join("\u0000");
+
+  return {
+    state: changed ? { ...next, updatedAt: new Date().toISOString() } : existing,
+    changed
+  };
+}
+
+function extractJsonObject(text: string) {
+  const trimmed = text.trim();
+  if (!trimmed) {
+    return null;
+  }
+
+  try {
+    return JSON.parse(trimmed) as unknown;
+  } catch {
+    const start = trimmed.indexOf("{");
+    const end = trimmed.lastIndexOf("}");
+
+    if (start < 0 || end <= start) {
+      return null;
+    }
+
+    try {
+      return JSON.parse(trimmed.slice(start, end + 1)) as unknown;
+    } catch {
+      return null;
+    }
+  }
+}
+
+function buildMemoryClassificationPrompt(
+  currentWorkingMemory: WorkingMemoryState,
+  currentLongTermMemory: LongTermMemoryState,
+  userMessage: StoredMessage,
+  assistantMessage: StoredMessage
+) {
+  return [
+    "You are a memory classifier for a chat app.",
+    "Return only JSON with the exact top-level keys: shortTerm, workingMemory, longTermMemory.",
+    "Use shortTerm for ephemeral facts that should stay only in raw chat history.",
+    "Use workingMemory for the active task card. Update title, goal, status, constraints, decisions, taskFacts, relevantFiles, openQuestions, and nextSteps when the exchange changes them.",
+    "Use longTermMemory for stable profile facts, preferences, decisions, and knowledge.",
+    "Only include fields that should change. Omit unchanged fields.",
+    "Do not invent facts. Prefer concise strings and short arrays.",
+    "",
+    "Current working memory:",
+    JSON.stringify(currentWorkingMemory),
+    "",
+    "Current long-term memory:",
+    JSON.stringify(currentLongTermMemory),
+    "",
+    "Latest exchange:",
+    JSON.stringify(toCompletionMessages([userMessage, assistantMessage]))
+  ].join("\n");
+}
+
+async function classifyAndPersistMemory(
+  userId: string,
+  currentWorkingMemory: WorkingMemoryState,
+  currentLongTermMemory: LongTermMemoryState,
+  userMessage: StoredMessage,
+  assistantMessage: StoredMessage
+): Promise<MemoryClassificationResult> {
+  if (!client) {
+    return {
+      error: "DEEPSEEK_API_KEY is not configured. Create .env from .env.example.",
+      totalTokens: null,
+      totalTokensExact: false
+    };
+  }
+
+  try {
+    const completion = await client.chat.completions.create({
+      model,
+      messages: [
+        {
+          role: "system",
+          content: buildMemoryClassificationPrompt(
+            currentWorkingMemory,
+            currentLongTermMemory,
+            userMessage,
+            assistantMessage
+          )
+        }
+      ],
+      stream: false,
+      thinking: {
+        type: "disabled"
+      }
+    } as Parameters<typeof client.chat.completions.create>[0] & {
+      stream: false;
+      thinking: {
+        type: "disabled";
+      };
+    });
+
+    const totalTokens = completion.usage?.total_tokens ?? null;
+    const rawClassification = completion.choices[0]?.message?.content ?? "";
+    const parsedClassification = normalizeMemoryClassificationUpdate(extractJsonObject(rawClassification));
+
+    if (!parsedClassification) {
+      return {
+        error: "Memory classifier returned invalid JSON.",
+        totalTokens,
+        totalTokensExact: typeof totalTokens === "number"
+      };
+    }
+
+    const workingPatch = parsedClassification.workingMemory;
+    const longTermPatch = parsedClassification.longTermMemory;
+
+    if (workingPatch) {
+      const currentWorking = workingMemoryStore.users[userId] ?? createEmptyWorkingMemoryState();
+      const mergedWorking = applyWorkingMemoryUpdate(currentWorking, workingPatch);
+
+      if (mergedWorking.changed) {
+        workingMemoryStore.users[userId] = mergedWorking.state;
+        await enqueueWorkingMemoryPersist();
+      }
+    }
+
+    if (longTermPatch) {
+      const currentLongTerm = longTermMemoryStore.users[userId] ?? createEmptyLongTermMemoryState();
+      const mergedLongTerm = applyLongTermMemoryUpdate(currentLongTerm, longTermPatch);
+
+      if (mergedLongTerm.changed) {
+        longTermMemoryStore.users[userId] = mergedLongTerm.state;
+        await enqueueLongTermMemoryPersist();
+      }
+    }
+
+    return {
+      error: null as string | null,
+      totalTokens,
+      totalTokensExact: typeof totalTokens === "number"
+    };
+  } catch (error) {
+    return {
+      error: error instanceof Error ? error.message : "Unknown memory update error.",
+      totalTokens: null,
+      totalTokensExact: false
+    };
+  }
+}
+
 app.get("/api/health", (_request, response) => {
   response.json({
     ok: true,
@@ -519,7 +1040,20 @@ app.get("/api/history", (request, response) => {
     return;
   }
 
-  response.json(getUserState(userId));
+  const state = getUserState(userId);
+  response.json(buildChatSnapshot(userId, state));
+});
+
+app.get("/api/memory", (request, response) => {
+  const userId = parseUserId(request.query.userId);
+
+  if (!userId) {
+    sendInvalidUserId(response);
+    return;
+  }
+
+  const state = getUserState(userId);
+  response.json(buildMemorySnapshot(userId, state));
 });
 
 app.put("/api/history", async (request, response) => {
@@ -532,15 +1066,15 @@ app.put("/api/history", async (request, response) => {
 
   const currentState = getUserState(userId);
   if (currentState.messages.length > 0) {
-    response.json(currentState);
+    response.json(buildChatSnapshot(userId, currentState));
     return;
   }
 
   const migratedState = normalizeUserState(request.body?.state);
   setUserState(userId, migratedState);
-  await enqueuePersist();
+  await enqueueHistoryPersist();
 
-  response.json(store.users[userId]);
+  response.json(buildChatSnapshot(userId, historyStore.users[userId]));
 });
 
 app.delete("/api/history", async (request, response) => {
@@ -551,10 +1085,38 @@ app.delete("/api/history", async (request, response) => {
     return;
   }
 
-  delete store.users[userId];
-  await enqueuePersist();
+  const currentState = getUserState(userId);
+  setUserState(userId, {
+    ...currentState,
+    messages: [],
+    contextTokens: 0,
+    contextTokensExact: true,
+    conversationTokens: 0,
+    conversationTokensExact: true,
+    memoryTokens: 0,
+    memoryTokensExact: true,
+    updatedAt: new Date().toISOString()
+  });
+  await enqueueHistoryPersist();
 
-  response.json(createEmptyState());
+  response.json(buildChatSnapshot(userId, historyStore.users[userId]));
+});
+
+app.delete("/api/memory/working", async (request, response) => {
+  const userId = parseUserId(request.query.userId);
+
+  if (!userId) {
+    sendInvalidUserId(response);
+    return;
+  }
+
+  workingMemoryStore.users[userId] = createEmptyWorkingMemoryState();
+  await enqueueWorkingMemoryPersist();
+
+  const state = getUserState(userId);
+  response.json({
+    ...buildChatSnapshot(userId, state)
+  });
 });
 
 app.post("/api/chat", async (request, response) => {
@@ -596,12 +1158,36 @@ app.post("/api/chat", async (request, response) => {
     attachments: attachmentValidation.attachments.length > 0 ? attachmentValidation.attachments : undefined
   };
   const messages = [...currentState.messages, userMessage];
+  const workingMemory = workingMemoryStore.users[userId] ?? createEmptyWorkingMemoryState();
+  const longTermMemory = longTermMemoryStore.users[userId] ?? createEmptyLongTermMemoryState();
+  const memoryMessages: Array<{ role: CompletionRole; content: string }> = [];
+
+  if (hasLongTermMemoryContent(longTermMemory)) {
+    memoryMessages.push({
+      role: "system",
+      content: [
+        "Long-term memory profile:",
+        JSON.stringify(longTermMemory)
+      ].join("\n")
+    });
+  }
+
+  if (hasWorkingMemoryContent(workingMemory)) {
+    memoryMessages.push({
+      role: "system",
+      content: [
+        "Working memory task card:",
+        JSON.stringify(workingMemory)
+      ].join("\n")
+    });
+  }
+
   const startedAt = performance.now();
 
   try {
     const completion = await client.chat.completions.create({
       model,
-      messages: toCompletionMessages(messages),
+      messages: [...memoryMessages, ...toCompletionMessages(messages)],
       stream: false,
       thinking: {
         type: "disabled"
@@ -619,6 +1205,7 @@ app.post("/api/chat", async (request, response) => {
     const completionTokens = completion.usage?.completion_tokens ?? null;
     const totalTokens = completion.usage?.total_tokens ?? null;
     const inputTokens =
+      memoryMessages.length === 0 &&
       currentState.contextTokensExact &&
       typeof promptTokens === "number" &&
       typeof currentState.contextTokens === "number"
@@ -667,9 +1254,31 @@ app.post("/api/chat", async (request, response) => {
     };
 
     setUserState(userId, nextState);
-    await enqueuePersist();
+    await enqueueHistoryPersist();
 
-    response.json(store.users[userId]);
+    const memoryUpdate = await classifyAndPersistMemory(
+      userId,
+      workingMemory,
+      longTermMemory,
+      userMessageWithTokens,
+      assistantMessage
+    );
+
+    const classificationTokensKnown = typeof memoryUpdate.totalTokens === "number";
+    const classificationTokens = classificationTokensKnown ? (memoryUpdate.totalTokens as number) : 0;
+    const updatedNextState: UserChatState = {
+      ...nextState,
+      memoryTokens: nextState.memoryTokens + classificationTokens,
+      memoryTokensExact:
+        nextState.memoryTokensExact &&
+        classificationTokensKnown &&
+        memoryUpdate.totalTokensExact
+    };
+
+    setUserState(userId, updatedNextState);
+    await enqueueHistoryPersist();
+
+    response.json(buildChatSnapshot(userId, historyStore.users[userId], memoryUpdate.error));
   } catch (error) {
     const message = error instanceof Error ? error.message : "Unknown DeepSeek API error.";
 
