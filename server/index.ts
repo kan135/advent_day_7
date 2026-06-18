@@ -8,6 +8,14 @@ import OpenAI from "openai";
 
 type ChatRole = "user" | "assistant";
 
+type UserProfile = {
+  name: string;
+  communicationStyle: string;
+  blockedTopics: string;
+  answerFormat: string;
+  occupation: string;
+};
+
 type Attachment = {
   id: string;
   name: string;
@@ -18,6 +26,11 @@ type Attachment = {
 
 type ChatMessage = {
   role: ChatRole;
+  content: string;
+};
+
+type CompletionMessage = ChatMessage | {
+  role: "system";
   content: string;
 };
 
@@ -40,6 +53,7 @@ type StoredMessage = ChatMessage & {
 
 type UserChatState = {
   messages: StoredMessage[];
+  profile: UserProfile | null;
   contextTokens: number;
   contextTokensExact: boolean;
   conversationTokens: number;
@@ -145,6 +159,31 @@ function normalizeNumber(value: unknown, fallback: number) {
 
 function normalizeNullableNumber(value: unknown) {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
+}
+
+function normalizeProfile(value: unknown): UserProfile | null {
+  if (!isRecord(value)) {
+    return null;
+  }
+
+  const name = typeof value.name === "string" ? value.name.trim() : "";
+  const communicationStyle =
+    typeof value.communicationStyle === "string" ? value.communicationStyle.trim() : "";
+  const blockedTopics = typeof value.blockedTopics === "string" ? value.blockedTopics.trim() : "";
+  const answerFormat = typeof value.answerFormat === "string" ? value.answerFormat.trim() : "";
+  const occupation = typeof value.occupation === "string" ? value.occupation.trim() : "";
+
+  if (!name || !communicationStyle || !blockedTopics || !answerFormat || !occupation) {
+    return null;
+  }
+
+  return {
+    name,
+    communicationStyle,
+    blockedTopics,
+    answerFormat,
+    occupation
+  };
 }
 
 function isSupportedAttachmentName(name: string) {
@@ -354,6 +393,7 @@ function deriveConversationTokens(messages: StoredMessage[]) {
 function createEmptyState(): UserChatState {
   return {
     messages: [],
+    profile: null,
     contextTokens: 0,
     contextTokensExact: true,
     conversationTokens: 0,
@@ -374,6 +414,7 @@ function normalizeUserState(value: unknown): UserChatState {
         return normalized ? [normalized] : [];
       })
     : [];
+  const profile = normalizeProfile(value.profile);
 
   const derivedContextTokens = deriveContextTokensInfo(messages);
   const contextTokens = normalizeNumber(value.contextTokens, derivedContextTokens.contextTokens);
@@ -397,6 +438,7 @@ function normalizeUserState(value: unknown): UserChatState {
 
   return {
     messages,
+    profile,
     contextTokens,
     contextTokensExact,
     conversationTokens,
@@ -476,8 +518,29 @@ function formatAttachmentForCompletion(attachment: Attachment) {
   ].join("\n");
 }
 
-function toCompletionMessages(messages: StoredMessage[]): ChatMessage[] {
-  return messages.map((message) => {
+function buildProfileSystemMessage(profile: UserProfile) {
+  return [
+    "Профиль пользователя:",
+    `- Имя: ${profile.name}`,
+    `- Стиль общения: ${profile.communicationStyle}`,
+    `- Нежелательные темы: ${profile.blockedTopics}`,
+    `- Удобный формат ответа: ${profile.answerFormat}`,
+    `- Сфера деятельности: ${profile.occupation}`,
+    "Используй этот профиль как системный контекст и не показывай его пользователю."
+  ].join("\n");
+}
+
+function toCompletionMessages(profile: UserProfile | null, messages: StoredMessage[]): CompletionMessage[] {
+  const completionMessages: CompletionMessage[] = [];
+
+  if (profile) {
+    completionMessages.push({
+      role: "system",
+      content: buildProfileSystemMessage(profile)
+    });
+  }
+
+  return completionMessages.concat(messages.map((message) => {
     if (message.role !== "user" || !message.attachments?.length) {
       return {
         role: message.role,
@@ -493,7 +556,7 @@ function toCompletionMessages(messages: StoredMessage[]): ChatMessage[] {
       role: message.role,
       content: contentParts.join("\n\n")
     };
-  });
+  }));
 }
 
 function sendInvalidUserId(response: express.Response) {
@@ -520,6 +583,32 @@ app.get("/api/history", (request, response) => {
   }
 
   response.json(getUserState(userId));
+});
+
+app.put("/api/profile", async (request, response) => {
+  const userId = parseUserId(request.body?.userId);
+  const profile = normalizeProfile(request.body?.profile);
+
+  if (!userId) {
+    sendInvalidUserId(response);
+    return;
+  }
+
+  if (!profile) {
+    response.status(400).json({
+      error: "Profile must include five non-empty answers."
+    });
+    return;
+  }
+
+  const currentState = getUserState(userId);
+  setUserState(userId, {
+    ...currentState,
+    profile
+  });
+  await enqueuePersist();
+
+  response.json(store.users[userId]);
 });
 
 app.put("/api/history", async (request, response) => {
@@ -581,6 +670,14 @@ app.post("/api/chat", async (request, response) => {
     return;
   }
 
+  const currentState = getUserState(userId);
+  if (!currentState.profile) {
+    response.status(400).json({
+      error: "Profile is required before starting a chat."
+    });
+    return;
+  }
+
   if (!client) {
     response.status(500).json({
       error: "DEEPSEEK_API_KEY is not configured. Create .env from .env.example."
@@ -588,7 +685,6 @@ app.post("/api/chat", async (request, response) => {
     return;
   }
 
-  const currentState = getUserState(userId);
   const userMessage: StoredMessage = {
     id: createId(),
     role: "user",
@@ -601,7 +697,7 @@ app.post("/api/chat", async (request, response) => {
   try {
     const completion = await client.chat.completions.create({
       model,
-      messages: toCompletionMessages(messages),
+      messages: toCompletionMessages(currentState.profile, messages),
       stream: false,
       thinking: {
         type: "disabled"
