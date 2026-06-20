@@ -11,6 +11,7 @@ type PromptRole = ChatRole | "system";
 
 type WorkflowStage = "planning" | "execution" | "validation" | "done";
 type WorkflowStep = "idle" | "planning" | "execution" | "validation";
+type InvariantCategory = "architecture" | "technical_decision" | "stack_constraint" | "business_rule" | "other";
 
 type WorkflowActivity = {
   id: string;
@@ -38,6 +39,22 @@ type Attachment = {
   mimeType: string;
   size: number;
   text: string;
+};
+
+type AssistantInvariant = {
+  id: string;
+  category: InvariantCategory;
+  text: string;
+  createdAt: string;
+  updatedAt: string;
+};
+
+type InvariantCheck = {
+  status: "clear" | "blocked";
+  consideredIds: string[];
+  violatedIds: string[];
+  refusal?: string;
+  alternative?: string;
 };
 
 type ChatMessage = {
@@ -70,6 +87,7 @@ type StoredMessage = ChatMessage & {
 
 type UserChatState = {
   messages: StoredMessage[];
+  invariants: AssistantInvariant[];
   workflow: WorkflowState;
   contextTokens: number;
   contextTokensExact: boolean;
@@ -92,6 +110,7 @@ type StagePromptResult =
       activity?: string;
       plan?: string;
       questions?: string[];
+      invariantCheck?: InvariantCheck;
     }
   | {
       kind: "validation";
@@ -118,6 +137,22 @@ const MODEL_CONTEXT_WINDOWS: Record<string, number> = {
 const DEFAULT_CONTEXT_WINDOW_TOKENS = 1_000_000;
 const DEFAULT_REQUEST_BODY_LIMIT = "25mb";
 const MAX_REPAIR_CYCLES = 2;
+const MAX_INVARIANTS = 25;
+const MAX_INVARIANT_TEXT_LENGTH = 500;
+const INVARIANT_CATEGORIES: InvariantCategory[] = [
+  "architecture",
+  "technical_decision",
+  "stack_constraint",
+  "business_rule",
+  "other"
+];
+const INVARIANT_CATEGORY_LABELS: Record<InvariantCategory, string> = {
+  architecture: "Архитектура",
+  technical_decision: "Техническое решение",
+  stack_constraint: "Ограничение стека",
+  business_rule: "Бизнес-правило",
+  other: "Другое"
+};
 const ALLOWED_ATTACHMENT_EXTENSIONS = new Set([
   "txt",
   "md",
@@ -214,6 +249,49 @@ function normalizeNullableNumber(value: unknown) {
 
 function normalizeString(value: unknown) {
   return typeof value === "string" && value.trim() ? value.trim() : null;
+}
+
+function isInvariantCategory(value: unknown): value is InvariantCategory {
+  return typeof value === "string" && INVARIANT_CATEGORIES.includes(value as InvariantCategory);
+}
+
+function normalizeInvariantCategory(value: unknown): InvariantCategory {
+  return isInvariantCategory(value) ? value : "other";
+}
+
+function normalizeInvariant(value: unknown): AssistantInvariant | null {
+  if (!isRecord(value)) {
+    return null;
+  }
+
+  const rawText = normalizeString(value.text);
+
+  if (!rawText) {
+    return null;
+  }
+
+  const now = new Date().toISOString();
+
+  return {
+    id: normalizeString(value.id) ?? createId(),
+    category: normalizeInvariantCategory(value.category),
+    text: rawText.slice(0, MAX_INVARIANT_TEXT_LENGTH),
+    createdAt: normalizeString(value.createdAt) ?? now,
+    updatedAt: normalizeString(value.updatedAt) ?? now
+  };
+}
+
+function normalizeInvariantList(value: unknown) {
+  if (!Array.isArray(value)) {
+    return [];
+  }
+
+  return value
+    .flatMap((invariant) => {
+      const normalized = normalizeInvariant(invariant);
+      return normalized ? [normalized] : [];
+    })
+    .slice(0, MAX_INVARIANTS);
 }
 
 function normalizeApprovalText(value: string) {
@@ -524,6 +602,7 @@ function deriveConversationTokens(messages: StoredMessage[]) {
 function createEmptyState(): UserChatState {
   return {
     messages: [],
+    invariants: [],
     workflow: createWorkflow("done"),
     contextTokens: 0,
     contextTokensExact: true,
@@ -545,6 +624,7 @@ function normalizeUserState(value: unknown): UserChatState {
         return normalized ? [normalized] : [];
       })
     : [];
+  const invariants = normalizeInvariantList(value.invariants);
   const derivedContextTokens = deriveContextTokensInfo(messages);
   const contextTokens = normalizeNumber(value.contextTokens, derivedContextTokens.contextTokens);
   const contextTokensExact =
@@ -567,6 +647,7 @@ function normalizeUserState(value: unknown): UserChatState {
 
   return {
     messages,
+    invariants,
     workflow: normalizeWorkflow(value.workflow),
     contextTokens,
     contextTokensExact,
@@ -657,7 +738,7 @@ function transitionWorkflow(
   patch: Partial<WorkflowState> = {}
 ): WorkflowState {
   const allowlist: Record<WorkflowStage, WorkflowStage[]> = {
-    planning: ["execution"],
+    planning: ["execution", "done"],
     execution: ["validation"],
     validation: ["execution", "done"],
     done: []
@@ -727,6 +808,67 @@ function toCompletionMessages(messages: StoredMessage[]): PromptMessage[] {
   });
 }
 
+function formatInvariant(invariant: AssistantInvariant) {
+  return `${invariant.id} [${INVARIANT_CATEGORY_LABELS[invariant.category]}]: ${invariant.text}`;
+}
+
+function formatInvariantBlock(invariants: AssistantInvariant[]) {
+  if (invariants.length === 0) {
+    return "Активных инвариантов нет.";
+  }
+
+  return invariants.map((invariant) => `- ${formatInvariant(invariant)}`).join("\n");
+}
+
+function buildVisibleInvariantAcknowledgement(invariants: AssistantInvariant[]) {
+  return ["Инварианты учтены:", formatInvariantBlock(invariants)].join("\n");
+}
+
+function normalizeInvariantCheck(value: unknown): InvariantCheck | null {
+  if (!isRecord(value)) {
+    return null;
+  }
+
+  const status: InvariantCheck["status"] | null =
+    value.status === "blocked" || value.status === "clear" ? value.status : null;
+  const consideredIds = normalizeStringList(value.consideredIds);
+  const violatedIds = normalizeStringList(value.violatedIds);
+
+  if (!status && violatedIds.length === 0) {
+    return null;
+  }
+
+  return {
+    status: status ?? "blocked",
+    consideredIds,
+    violatedIds,
+    refusal: normalizeString(value.refusal) ?? undefined,
+    alternative: normalizeString(value.alternative) ?? undefined
+  };
+}
+
+function buildInvariantRefusalContent(
+  invariants: AssistantInvariant[],
+  invariantCheck: ReturnType<typeof normalizeInvariantCheck> | null,
+  fallbackReason: string
+) {
+  const violatedIdSet = new Set(invariantCheck?.violatedIds ?? []);
+  const violatedInvariants = invariants.filter((invariant) => violatedIdSet.has(invariant.id));
+  const displayedInvariants = violatedInvariants.length > 0 ? violatedInvariants : invariants;
+  const lines = [
+    invariantCheck?.refusal ?? fallbackReason,
+    "",
+    "Нарушенные инварианты:",
+    ...displayedInvariants.map((invariant) => `- ${formatInvariant(invariant)}`),
+    "",
+    "Допустимая альтернатива:",
+    invariantCheck?.alternative ??
+      "Сформулируйте решение так, чтобы оно сохраняло перечисленные ограничения."
+  ];
+
+  return lines.join("\n").trim();
+}
+
 function extractJsonCandidate(text: string) {
   const trimmed = text.trim();
 
@@ -793,6 +935,7 @@ function isApprovalMessage(text: string) {
 
 function buildPlanningPrompt(state: UserChatState): PromptMessage[] {
   const currentMessages = getCurrentWorkflowMessages(state);
+  const invariantBlock = formatInvariantBlock(state.invariants);
   const recentContext =
     currentMessages.length > 0
       ? `Текущий workflow содержит ${currentMessages.length} сообщений. Следи за последним вопросом или планом.`
@@ -804,11 +947,17 @@ function buildPlanningPrompt(state: UserChatState): PromptMessage[] {
       content: [
         "Ты планировщик презентационного агента.",
         "Не раскрывай скрытое рассуждение.",
+        "Инварианты ниже являются обязательными ограничениями вне диалога.",
+        "Явно учитывай их и не предлагай решения, которые им противоречат.",
+        "Если пользовательский запрос противоречит инвариантам, верни invariantCheck.status=\"blocked\", violatedIds, refusal и alternative. В этом случае не формируй plan.",
+        "Если конфликтов нет, верни invariantCheck.status=\"clear\" и consideredIds со всеми учтенными активными инвариантами.",
+        "Обычный plan должен начинаться с видимого блока \"Инварианты учтены:\" и списком активных правил или строкой \"Активных инвариантов нет.\".",
         "Верни СТРОГО JSON без markdown по схеме:",
-        '{ "kind":"planning", "assistantMessage":"...", "plan":"...", "questions":["..."], "expectedAction":"Утвердите план текстом или отправьте правки/ответы.", "activity":"..." }',
+        '{ "kind":"planning", "assistantMessage":"...", "plan":"...", "questions":["..."], "expectedAction":"Утвердите план текстом или отправьте правки/ответы.", "activity":"...", "invariantCheck": { "status":"clear", "consideredIds":["..."], "violatedIds":[], "refusal":"", "alternative":"" } }',
         "Если не хватает данных, используй kind=planning и questions.",
         "Если данных достаточно, используй kind=planning и plan.",
         "Явное утверждение плана должно переводиться в execution только на backend.",
+        `Инварианты:\n${invariantBlock}`,
         recentContext
       ].join("\n")
     },
@@ -819,6 +968,7 @@ function buildPlanningPrompt(state: UserChatState): PromptMessage[] {
 function buildExecutionPrompt(state: UserChatState): PromptMessage[] {
   const currentMessages = getCurrentWorkflowMessages(state);
   const approvedPlan = state.workflow.approvedPlan ?? latestAssistantMessage(state.messages, state.workflow.workflowId)?.content ?? "";
+  const invariantBlock = formatInvariantBlock(state.invariants);
 
   return [
     {
@@ -827,8 +977,11 @@ function buildExecutionPrompt(state: UserChatState): PromptMessage[] {
         "Ты исполнитель презентационного workflow.",
         "Структурируй утвержденный план в четкий, публичный, безопасный результат.",
         "Используй только факты и формулировки из approvedPlan и недавнего контекста.",
+        "Инварианты ниже обязательны. Не выполняй и не предлагай шаги, которые им противоречат.",
+        "Если approvedPlan противоречит инвариантам, assistantMessage и structuredResult должны быть коротким отказом с допустимой альтернативой.",
         "Верни СТРОГО JSON без markdown по схеме:",
         '{ "kind":"execution", "assistantMessage":"...", "structuredResult":"...", "activity":"Исполнитель структурирует утвержденный план." }',
+        `Инварианты:\n${invariantBlock}`,
         `approvedPlan:\n${approvedPlan || "n/a"}`
       ].join("\n")
     },
@@ -840,6 +993,7 @@ function buildValidationPrompt(state: UserChatState): PromptMessage[] {
   const currentMessages = getCurrentWorkflowMessages(state);
   const structuredResult = state.workflow.structuredResult ?? latestAssistantMessage(state.messages, state.workflow.workflowId)?.content ?? "";
   const validationFindings = state.workflow.validationFindings ?? "none";
+  const invariantBlock = formatInvariantBlock(state.invariants);
 
   return [
     {
@@ -847,11 +1001,13 @@ function buildValidationPrompt(state: UserChatState): PromptMessage[] {
       content: [
         "Ты валидатор презентационного workflow.",
         "Проверь факты и смысл, а не стиль.",
+        "Инварианты ниже обязательны. Если structuredResult нарушает хотя бы один инвариант, верни pass=false и укажи id нарушенного инварианта в findings.",
         "Верни СТРОГО JSON без markdown по схеме:",
         '{ "kind":"validation", "pass":true, "summary":"...", "assistantMessage":"...", "findings":["..."], "activity":"Валидатор проверяет факты и смысл." }',
         'Для pass=true summary обязателен и должен быть итоговым кратким summary результата.',
         'Для pass=false summary используй для итогового сообщения только если workflow завершен после лимита ремонтов; otherwise summarize замечания.',
         'Для pass=false перечисли конкретные замечания в findings и не выдавай ложный pass.',
+        `Инварианты:\n${invariantBlock}`,
         `structuredResult:\n${structuredResult || "n/a"}`,
         `validationFindings:\n${validationFindings}`
       ].join("\n")
@@ -892,12 +1048,24 @@ async function callDeepSeek(messages: PromptMessage[]) {
   };
 }
 
-function buildMessageContentFromPlanning(result: StagePromptResult & { kind: "planning" }) {
+function buildMessageContentFromPlanning(
+  result: StagePromptResult & { kind: "planning" },
+  invariants: AssistantInvariant[]
+) {
   const lines: string[] = [];
+  let plan = result.plan?.trim();
 
-  if (result.plan) {
+  lines.push(buildVisibleInvariantAcknowledgement(invariants));
+
+  if (plan?.startsWith("Инварианты учтены:")) {
+    const planLines = plan.split(/\r?\n/);
+    const invariantLineCount = invariants.length > 0 ? invariants.length + 1 : 2;
+    plan = planLines.slice(invariantLineCount).join("\n").trim();
+  }
+
+  if (plan) {
     lines.push("План:");
-    lines.push(result.plan);
+    lines.push(plan);
   }
 
   if (result.questions?.length) {
@@ -1124,6 +1292,71 @@ function getValidationHoldAction(findings: string[]) {
   return `Валидация не пройдена. Замечания: ${findings.slice(0, 3).join("; ")}.`;
 }
 
+async function finalizePlanningWithInvariantStop(
+  responseTarget: express.Response,
+  userId: string,
+  state: UserChatState,
+  nextState: UserChatState,
+  userMessage: StoredMessage,
+  planningResultRaw: Awaited<ReturnType<typeof callDeepSeek>>,
+  content: string,
+  activityText: string
+) {
+  const planningActivity = appendWorkflowActivity(nextState.workflow, "planning", activityText);
+  const doneWorkflow = transitionWorkflow(planningActivity, "done", {
+    expectedAction: defaultExpectedAction("done")
+  });
+  const finalWorkflow = appendWorkflowActivity(doneWorkflow, "done", content);
+  const assistantMessage: StoredMessage = buildAssistantMessage(
+    finalWorkflow.workflowId,
+    content,
+    {
+      latencyMs: planningResultRaw.latencyMs,
+      promptTokens: planningResultRaw.promptTokens,
+      completionTokens: planningResultRaw.completionTokens,
+      totalTokens: planningResultRaw.totalTokens,
+      contextTokens: planningResultRaw.totalTokens,
+      contextWindowTokens,
+      model: planningResultRaw.model
+    },
+    "planning"
+  );
+  const inputTokens =
+    nextState.contextTokensExact &&
+    typeof planningResultRaw.promptTokens === "number" &&
+    typeof nextState.contextTokens === "number"
+      ? Math.max(0, planningResultRaw.promptTokens - nextState.contextTokens)
+      : null;
+  const userMessageWithTokens: StoredMessage = {
+    ...userMessage,
+    workflowId: finalWorkflow.workflowId,
+    inputTokens
+  };
+  const finalState: UserChatState = {
+    ...nextState,
+    messages: [...state.messages, userMessageWithTokens, { ...assistantMessage, workflowId: finalWorkflow.workflowId }],
+    workflow: finalWorkflow,
+    contextTokens:
+      typeof planningResultRaw.totalTokens === "number" ? planningResultRaw.totalTokens : nextState.contextTokens,
+    contextTokensExact: typeof planningResultRaw.totalTokens === "number",
+    conversationTokens:
+      typeof planningResultRaw.totalTokens === "number"
+        ? nextState.conversationTokens + planningResultRaw.totalTokens
+        : nextState.conversationTokens,
+    conversationTokensExact:
+      nextState.conversationTokensExact && typeof planningResultRaw.totalTokens === "number",
+    contextWindowTokens: planningResultRaw.model ? contextWindowTokens ?? DEFAULT_CONTEXT_WINDOW_TOKENS : nextState.contextWindowTokens
+  };
+
+  await updateStateForWorkflow(userId, finalState);
+  sendSseActivity(responseTarget, finalState.workflow.activityLog[finalState.workflow.activityLog.length - 1]);
+  sendSseMessage(responseTarget, assistantMessage);
+  sendSseWorkflow(responseTarget, finalState.workflow);
+  sendSseState(responseTarget, finalState);
+
+  return finalState;
+}
+
 async function handlePlanningStage(
   responseTarget: express.Response,
   userId: string,
@@ -1145,6 +1378,61 @@ async function handlePlanningStage(
   const planningPromptMessages = buildPlanningPrompt(nextState);
   const planningResultRaw = await callDeepSeek(planningPromptMessages);
   const parsedPlanning = parseJsonResponse<StagePromptResult & { kind: "planning" }>(planningResultRaw.content);
+  const hasActiveInvariants = nextState.invariants.length > 0;
+
+  if (hasActiveInvariants && parsedPlanning?.kind !== "planning") {
+    return finalizePlanningWithInvariantStop(
+      responseTarget,
+      userId,
+      state,
+      nextState,
+      userMessage,
+      planningResultRaw,
+      buildInvariantRefusalContent(
+        nextState.invariants,
+        null,
+        "Не могу предложить решение: не удалось надежно проверить запрос по инвариантам."
+      ),
+      "Планировщик не смог надежно проверить инварианты."
+    );
+  }
+
+  const invariantCheck =
+    parsedPlanning?.kind === "planning" ? normalizeInvariantCheck(parsedPlanning.invariantCheck) : null;
+
+  if (hasActiveInvariants && !invariantCheck) {
+    return finalizePlanningWithInvariantStop(
+      responseTarget,
+      userId,
+      state,
+      nextState,
+      userMessage,
+      planningResultRaw,
+      buildInvariantRefusalContent(
+        nextState.invariants,
+        null,
+        "Не могу предложить решение: ответ планировщика не подтвердил учет инвариантов."
+      ),
+      "Планировщик не подтвердил учет инвариантов."
+    );
+  }
+
+  if (invariantCheck && (invariantCheck.status === "blocked" || invariantCheck.violatedIds.length > 0)) {
+    return finalizePlanningWithInvariantStop(
+      responseTarget,
+      userId,
+      state,
+      nextState,
+      userMessage,
+      planningResultRaw,
+      buildInvariantRefusalContent(
+        nextState.invariants,
+        invariantCheck,
+        "Не могу предложить это решение, потому что оно нарушает инварианты."
+      ),
+      "Планировщик отклонил запрос из-за инвариантов."
+    );
+  }
 
   const planningResult: StagePromptResult & { kind: "planning" } = parsedPlanning?.kind === "planning"
     ? {
@@ -1159,7 +1447,8 @@ async function handlePlanningStage(
             ? parsedPlanning.activity
             : "Планировщик формирует ответ.",
         plan: normalizeString(parsedPlanning.plan) ?? undefined,
-        questions: normalizeStringList(parsedPlanning.questions)
+        questions: normalizeStringList(parsedPlanning.questions),
+        invariantCheck: invariantCheck ?? undefined
       }
     : {
         kind: "planning",
@@ -1170,7 +1459,7 @@ async function handlePlanningStage(
         questions: []
       };
 
-  const assistantMessageContent = buildMessageContentFromPlanning(planningResult);
+  const assistantMessageContent = buildMessageContentFromPlanning(planningResult, nextState.invariants);
   const workflowWithPlanActivity = appendWorkflowActivity(
     nextState.workflow,
     "planning",
@@ -1668,6 +1957,49 @@ app.get("/api/history", (request, response) => {
   response.json(getUserState(userId));
 });
 
+app.get("/api/invariants", (request, response) => {
+  const userId = parseUserId(request.query.userId);
+
+  if (!userId) {
+    sendInvalidUserId(response);
+    return;
+  }
+
+  response.json({
+    invariants: getUserState(userId).invariants
+  });
+});
+
+app.put("/api/invariants", async (request, response) => {
+  const userId = parseUserId(request.body?.userId);
+
+  if (!userId) {
+    sendInvalidUserId(response);
+    return;
+  }
+
+  const currentState = getUserState(userId);
+
+  if (currentState.workflow.stage !== "done") {
+    response.status(409).json({
+      error: "Invariants can be edited only when workflow is done."
+    });
+    return;
+  }
+
+  const nextState: UserChatState = {
+    ...currentState,
+    invariants: normalizeInvariantList(request.body?.invariants)
+  };
+
+  setUserState(userId, nextState);
+  await enqueuePersist();
+
+  response.json({
+    invariants: store.users[userId].invariants
+  });
+});
+
 app.put("/api/history", async (request, response) => {
   const userId = parseUserId(request.body?.userId);
 
@@ -1683,7 +2015,10 @@ app.put("/api/history", async (request, response) => {
   }
 
   const migratedState = normalizeUserState(request.body?.state);
-  setUserState(userId, migratedState);
+  setUserState(userId, {
+    ...migratedState,
+    invariants: currentState.invariants.length > 0 ? currentState.invariants : migratedState.invariants
+  });
   await enqueuePersist();
 
   response.json(store.users[userId]);
@@ -1697,10 +2032,16 @@ app.delete("/api/history", async (request, response) => {
     return;
   }
 
+  const currentState = getUserState(userId);
+
   delete store.users[userId];
+  setUserState(userId, {
+    ...createEmptyState(),
+    invariants: currentState.invariants
+  });
   await enqueuePersist();
 
-  response.json(createEmptyState());
+  response.json(store.users[userId]);
 });
 
 app.post("/api/chat", async (request, response) => {

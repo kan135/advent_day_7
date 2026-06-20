@@ -22,6 +22,7 @@ body {
 }
 
 button,
+select,
 textarea {
   font: inherit;
 }
@@ -38,7 +39,7 @@ button {
 
 .chat-panel {
   display: grid;
-  grid-template-rows: auto 1fr auto auto auto;
+  grid-template-rows: auto 1fr auto auto auto auto;
   width: min(920px, 100%);
   min-height: calc(100vh - 36px);
   margin: 0 auto;
@@ -415,6 +416,142 @@ button {
   color: #667870;
   font-size: 12px;
   line-height: 1.3;
+}
+
+.invariants-panel {
+  display: grid;
+  gap: 10px;
+  padding: 10px 16px 12px;
+  border-top: 1px solid rgba(73, 94, 86, 0.12);
+  background: #f7fbf9;
+}
+
+.invariants-panel-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.invariants-heading {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.invariants-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  color: #20302a;
+  font-size: 13px;
+  font-weight: 720;
+  line-height: 1.2;
+}
+
+.invariants-subtitle,
+.invariants-empty {
+  color: #667870;
+  font-size: 12px;
+  line-height: 1.25;
+}
+
+.invariants-actions {
+  display: inline-flex;
+  flex: 0 0 auto;
+  gap: 6px;
+}
+
+.mini-icon-button {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  color: #60756c;
+  background: transparent;
+  cursor: pointer;
+  transition:
+    background-color 140ms ease,
+    color 140ms ease,
+    transform 140ms ease;
+}
+
+.mini-icon-button:hover:not(:disabled) {
+  background: rgba(49, 168, 120, 0.12);
+  color: #23835f;
+}
+
+.mini-icon-button:active:not(:disabled) {
+  transform: scale(0.96);
+}
+
+.mini-icon-button:disabled {
+  color: #aab7b1;
+  cursor: not-allowed;
+}
+
+.invariants-list {
+  display: grid;
+  gap: 8px;
+}
+
+.invariant-item {
+  display: grid;
+  gap: 7px;
+  padding: 9px;
+  border: 1px solid rgba(73, 94, 86, 0.14);
+  border-radius: 8px;
+  background: #ffffff;
+}
+
+.invariant-controls {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+}
+
+.invariant-controls select,
+.invariant-item textarea {
+  width: 100%;
+  border: 1px solid #d8e1dc;
+  border-radius: 8px;
+  outline: none;
+  color: #17251f;
+  background: #f8fbf9;
+  transition:
+    border-color 140ms ease,
+    box-shadow 140ms ease,
+    background-color 140ms ease;
+}
+
+.invariant-controls select {
+  min-height: 34px;
+  padding: 6px 9px;
+  font-size: 13px;
+}
+
+.invariant-item textarea {
+  min-height: 58px;
+  resize: vertical;
+  padding: 8px 10px;
+  font-size: 13px;
+  line-height: 1.35;
+}
+
+.invariant-controls select:focus,
+.invariant-item textarea:focus {
+  border-color: #35a879;
+  background: #ffffff;
+  box-shadow: 0 0 0 3px rgba(53, 168, 121, 0.14);
+}
+
+.invariant-controls select:disabled,
+.invariant-item textarea:disabled {
+  color: #87968f;
+  background: #f1f5f3;
+  cursor: not-allowed;
 }
 
 .context-meter {

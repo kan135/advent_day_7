@@ -1,9 +1,10 @@
-import { Paperclip, Send, Trash2, X } from "lucide-react";
+import { Paperclip, Plus, Save, Send, ShieldCheck, Trash2, X } from "lucide-react";
 import { ChangeEvent, FormEvent, KeyboardEvent, useEffect, useRef, useState } from "react";
 
 type Role = "user" | "assistant";
 type WorkflowStage = "planning" | "execution" | "validation" | "done";
 type WorkflowStep = "idle" | "planning" | "execution" | "validation";
+type InvariantCategory = "architecture" | "technical_decision" | "stack_constraint" | "business_rule" | "other";
 
 type WorkflowActivity = {
   id: string;
@@ -31,6 +32,14 @@ type UiAttachment = {
   mimeType: string;
   size: number;
   text: string;
+};
+
+type AssistantInvariant = {
+  id: string;
+  category: InvariantCategory;
+  text: string;
+  createdAt: string;
+  updatedAt: string;
 };
 
 type ResponseMeta = {
@@ -61,6 +70,7 @@ type HealthResponse = {
 
 type StoredChatState = {
   messages: UiMessage[];
+  invariants: AssistantInvariant[];
   workflow: WorkflowState;
   contextTokens: number;
   contextTokensExact: boolean;
@@ -70,9 +80,29 @@ type StoredChatState = {
   updatedAt?: string;
 };
 
+type InvariantResponse = {
+  invariants: AssistantInvariant[];
+};
+
 const LEGACY_STORAGE_KEY = "deepseek-telegram-chat:messages";
 const USER_ID_STORAGE_KEY = "deepseek-telegram-chat:user-id";
 const DEFAULT_CONTEXT_WINDOW_TOKENS = 1_000_000;
+const MAX_INVARIANTS = 25;
+const MAX_INVARIANT_TEXT_LENGTH = 500;
+const INVARIANT_CATEGORIES: InvariantCategory[] = [
+  "architecture",
+  "technical_decision",
+  "stack_constraint",
+  "business_rule",
+  "other"
+];
+const INVARIANT_CATEGORY_LABELS: Record<InvariantCategory, string> = {
+  architecture: "Архитектура",
+  technical_decision: "Техрешение",
+  stack_constraint: "Стек",
+  business_rule: "Бизнес-правило",
+  other: "Другое"
+};
 const ALLOWED_ATTACHMENT_EXTENSIONS = new Set([
   "txt",
   "md",
@@ -226,6 +256,46 @@ function normalizeWorkflow(value: unknown): WorkflowState {
   };
 }
 
+function isInvariantCategory(value: unknown): value is InvariantCategory {
+  return typeof value === "string" && INVARIANT_CATEGORIES.includes(value as InvariantCategory);
+}
+
+function normalizeInvariant(value: unknown): AssistantInvariant | null {
+  if (!value || typeof value !== "object") {
+    return null;
+  }
+
+  const candidate = value as Partial<AssistantInvariant>;
+  const text = typeof candidate.text === "string" ? candidate.text.trim() : "";
+
+  if (!text) {
+    return null;
+  }
+
+  const now = new Date().toISOString();
+
+  return {
+    id: typeof candidate.id === "string" && candidate.id.trim() ? candidate.id : createId(),
+    category: isInvariantCategory(candidate.category) ? candidate.category : "other",
+    text: text.slice(0, MAX_INVARIANT_TEXT_LENGTH),
+    createdAt: typeof candidate.createdAt === "string" && candidate.createdAt.trim() ? candidate.createdAt : now,
+    updatedAt: typeof candidate.updatedAt === "string" && candidate.updatedAt.trim() ? candidate.updatedAt : now
+  };
+}
+
+function normalizeInvariantList(value: unknown) {
+  if (!Array.isArray(value)) {
+    return [];
+  }
+
+  return value
+    .flatMap((invariant) => {
+      const normalized = normalizeInvariant(invariant);
+      return normalized ? [normalized] : [];
+    })
+    .slice(0, MAX_INVARIANTS);
+}
+
 function createUserId() {
   if (typeof crypto !== "undefined" && "randomUUID" in crypto) {
     return crypto.randomUUID().replace(/-/g, "_");
@@ -358,6 +428,7 @@ function loadLegacyStoredState(): StoredChatState | null {
     if (!Array.isArray(parsed)) {
       const stored = parsed as Partial<StoredChatState>;
       const messages = Array.isArray(stored.messages) ? stored.messages.filter(isUiMessage) : [];
+      const invariants = normalizeInvariantList(stored.invariants);
       const derivedContextTokens = deriveContextTokensInfo(messages);
       const contextTokens =
         typeof stored.contextTokens === "number" && Number.isFinite(stored.contextTokens)
@@ -371,6 +442,7 @@ function loadLegacyStoredState(): StoredChatState | null {
 
       return {
         messages,
+        invariants,
         workflow: createDefaultWorkflow(),
         contextTokens: Math.max(0, contextTokens),
         contextTokensExact:
@@ -390,6 +462,7 @@ function loadLegacyStoredState(): StoredChatState | null {
 
     return {
       messages,
+      invariants: [],
       workflow: createDefaultWorkflow(),
       contextTokens: derivedContextTokens.contextTokens,
       contextTokensExact: derivedContextTokens.contextTokensExact,
@@ -518,6 +591,7 @@ async function requestJson<T>(input: RequestInfo | URL, init: RequestInit, fallb
 export default function App() {
   const [userId] = useState(getOrCreateUserId);
   const [messages, setMessages] = useState<UiMessage[]>([]);
+  const [invariants, setInvariants] = useState<AssistantInvariant[]>([]);
   const [contextTokens, setContextTokens] = useState(0);
   const [contextTokensExact, setContextTokensExact] = useState(true);
   const [conversationTokens, setConversationTokens] = useState(0);
@@ -531,6 +605,7 @@ export default function App() {
   const [selectedAttachment, setSelectedAttachment] = useState<UiAttachment | null>(null);
   const [isSending, setIsSending] = useState(false);
   const [isLoadingHistory, setIsLoadingHistory] = useState(true);
+  const [isSavingInvariants, setIsSavingInvariants] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [liveActivities, setLiveActivities] = useState<WorkflowActivity[]>([]);
   const endRef = useRef<HTMLDivElement | null>(null);
@@ -541,9 +616,11 @@ export default function App() {
   const hasMessages = messages.length > 0;
   const isBusy = isSending || isLoadingHistory;
   const canCompose = !isBusy && (workflow.stage === "planning" || workflow.stage === "done");
+  const canEditInvariants = !isBusy && !isSavingInvariants && workflow.stage === "done";
 
   function applyChatState(state: StoredChatState) {
     setMessages(state.messages);
+    setInvariants(normalizeInvariantList(state.invariants));
     setWorkflow(state.workflow ?? createDefaultWorkflow());
     setContextTokens(state.contextTokens);
     setContextTokensExact(state.contextTokensExact);
@@ -852,6 +929,93 @@ export default function App() {
     }
   }
 
+  function addInvariant() {
+    if (!canEditInvariants || invariants.length >= MAX_INVARIANTS) {
+      return;
+    }
+
+    const now = new Date().toISOString();
+
+    setInvariants((current) => [
+      ...current,
+      {
+        id: createId(),
+        category: "other",
+        text: "",
+        createdAt: now,
+        updatedAt: now
+      }
+    ]);
+  }
+
+  function updateInvariant(
+    id: string,
+    patch: Partial<Pick<AssistantInvariant, "category" | "text">>
+  ) {
+    if (!canEditInvariants) {
+      return;
+    }
+
+    setInvariants((current) =>
+      current.map((invariant) =>
+        invariant.id === id
+          ? {
+              ...invariant,
+              ...patch,
+              text:
+                typeof patch.text === "string"
+                  ? patch.text.slice(0, MAX_INVARIANT_TEXT_LENGTH)
+                  : invariant.text,
+              updatedAt: new Date().toISOString()
+            }
+          : invariant
+      )
+    );
+  }
+
+  function removeInvariant(id: string) {
+    if (!canEditInvariants) {
+      return;
+    }
+
+    setInvariants((current) => current.filter((invariant) => invariant.id !== id));
+  }
+
+  async function saveInvariants() {
+    if (!canEditInvariants) {
+      return;
+    }
+
+    setIsSavingInvariants(true);
+    setError(null);
+
+    try {
+      const response = await requestJson<InvariantResponse>(
+        "/api/invariants",
+        {
+          method: "PUT",
+          headers: {
+            "Content-Type": "application/json"
+          },
+          body: JSON.stringify({
+            userId,
+            invariants
+          })
+        },
+        "Не удалось сохранить инварианты."
+      );
+
+      setInvariants(normalizeInvariantList(response.invariants));
+    } catch (caughtError) {
+      const message =
+        caughtError instanceof Error ? caughtError.message : "Не удалось сохранить инварианты.";
+
+      setError(message);
+    } finally {
+      setIsSavingInvariants(false);
+    }
+  }
+
   async function clearMessages() {
     if (!hasMessages || isBusy) {
       return;
@@ -864,6 +1028,7 @@ export default function App() {
 
     const previousState: StoredChatState = {
       messages,
+      invariants,
       workflow,
       contextTokens,
       contextTokensExact,
@@ -1029,6 +1194,98 @@ export default function App() {
             <div className="workflow-panel-activity">
               {(isSending ? liveActivities : workflow.activityLog.slice(-3)).map((activity) => (
                 <div key={activity.id}>{activity.text}</div>
+              ))}
+            </div>
+          )}
+        </div>
+
+        <div className="invariants-panel" aria-label="Инварианты ассистента">
+          <div className="invariants-panel-header">
+            <div className="invariants-heading">
+              <div className="invariants-title">
+                <ShieldCheck size={16} strokeWidth={2.2} />
+                <span>Инварианты</span>
+              </div>
+              <div className="invariants-subtitle">
+                {invariants.length > 0
+                  ? `${invariants.length}/${MAX_INVARIANTS} правил`
+                  : "Правила не заданы"}
+              </div>
+            </div>
+            <div className="invariants-actions">
+              <button
+                className="mini-icon-button"
+                type="button"
+                onClick={addInvariant}
+                disabled={!canEditInvariants || invariants.length >= MAX_INVARIANTS}
+                aria-label="Добавить инвариант"
+                title="Добавить инвариант"
+              >
+                <Plus size={16} strokeWidth={2.4} />
+              </button>
+              <button
+                className="mini-icon-button"
+                type="button"
+                onClick={() => void saveInvariants()}
+                disabled={!canEditInvariants}
+                aria-label="Сохранить инварианты"
+                title="Сохранить инварианты"
+              >
+                <Save size={16} strokeWidth={2.3} />
+              </button>
+            </div>
+          </div>
+
+          {invariants.length === 0 ? (
+            <div className="invariants-empty">
+              Нет активных инвариантов.
+            </div>
+          ) : (
+            <div className="invariants-list">
+              {invariants.map((invariant) => (
+                <div className="invariant-item" key={invariant.id}>
+                  <div className="invariant-controls">
+                    <select
+                      value={invariant.category}
+                      onChange={(event) =>
+                        updateInvariant(invariant.id, {
+                          category: event.target.value as InvariantCategory
+                        })
+                      }
+                      disabled={!canEditInvariants}
+                      aria-label="Категория инварианта"
+                    >
+                      {INVARIANT_CATEGORIES.map((category) => (
+                        <option key={category} value={category}>
+                          {INVARIANT_CATEGORY_LABELS[category]}
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      className="mini-icon-button"
+                      type="button"
+                      onClick={() => removeInvariant(invariant.id)}
+                      disabled={!canEditInvariants}
+                      aria-label="Удалить инвариант"
+                      title="Удалить инвариант"
+                    >
+                      <Trash2 size={15} strokeWidth={2.2} />
+                    </button>
+                  </div>
+                  <textarea
+                    value={invariant.text}
+                    onChange={(event) =>
+                      updateInvariant(invariant.id, {
+                        text: event.target.value
+                      })
+                    }
+                    maxLength={MAX_INVARIANT_TEXT_LENGTH}
+                    rows={2}
+                    disabled={!canEditInvariants}
+                    placeholder="Текст инварианта"
+                    aria-label="Текст инварианта"
+                  />
+                </div>
               ))}
             </div>
           )}
