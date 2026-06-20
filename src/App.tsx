@@ -2,6 +2,28 @@ import { Paperclip, Send, Trash2, X } from "lucide-react";
 import { ChangeEvent, FormEvent, KeyboardEvent, useEffect, useRef, useState } from "react";
 
 type Role = "user" | "assistant";
+type WorkflowStage = "planning" | "execution" | "validation" | "done";
+type WorkflowStep = "idle" | "planning" | "execution" | "validation";
+
+type WorkflowActivity = {
+  id: string;
+  at: string;
+  stage: WorkflowStage;
+  text: string;
+};
+
+type WorkflowState = {
+  stage: WorkflowStage;
+  currentStep: WorkflowStep;
+  expectedAction: string;
+  workflowId: string;
+  approvedPlan: string | null;
+  structuredResult: string | null;
+  validationFindings: string | null;
+  repairCount: number;
+  activityLog: WorkflowActivity[];
+  updatedAt: string;
+};
 
 type UiAttachment = {
   id: string;
@@ -28,6 +50,7 @@ type UiMessage = {
   attachments?: UiAttachment[];
   inputTokens?: number | null;
   meta?: ResponseMeta;
+  workflowId?: string | null;
 };
 
 type HealthResponse = {
@@ -38,6 +61,7 @@ type HealthResponse = {
 
 type StoredChatState = {
   messages: UiMessage[];
+  workflow: WorkflowState;
   contextTokens: number;
   contextTokensExact: boolean;
   conversationTokens: number;
@@ -102,6 +126,106 @@ function createId() {
   return `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
+function createDefaultWorkflow(): WorkflowState {
+  const now = new Date().toISOString();
+
+  return {
+    stage: "done",
+    currentStep: "idle",
+    expectedAction: "Отправьте новый запрос, чтобы начать следующий workflow.",
+    workflowId: createId(),
+    approvedPlan: null,
+    structuredResult: null,
+    validationFindings: null,
+    repairCount: 0,
+    activityLog: [],
+    updatedAt: now
+  };
+}
+
+function normalizeWorkflow(value: unknown): WorkflowState {
+  if (!value || typeof value !== "object") {
+    return createDefaultWorkflow();
+  }
+
+  const candidate = value as Partial<WorkflowState>;
+  const stage =
+    candidate.stage === "planning" ||
+    candidate.stage === "execution" ||
+    candidate.stage === "validation" ||
+    candidate.stage === "done"
+      ? candidate.stage
+      : "done";
+
+  return {
+    stage,
+    currentStep:
+      candidate.currentStep === "planning" ||
+      candidate.currentStep === "execution" ||
+      candidate.currentStep === "validation"
+        ? candidate.currentStep
+        : "idle",
+    expectedAction:
+      typeof candidate.expectedAction === "string" && candidate.expectedAction.trim()
+        ? candidate.expectedAction
+        : stage === "planning"
+          ? "Утвердите план текстом или отправьте правки/ответы."
+          : stage === "execution"
+            ? "Исполнитель структурирует утвержденный план."
+            : stage === "validation"
+              ? "Валидатор проверяет факты и смысл."
+              : "Отправьте новый запрос, чтобы начать следующий workflow.",
+    workflowId: typeof candidate.workflowId === "string" && candidate.workflowId.trim() ? candidate.workflowId : createId(),
+    approvedPlan: typeof candidate.approvedPlan === "string" && candidate.approvedPlan.trim() ? candidate.approvedPlan : null,
+    structuredResult:
+      typeof candidate.structuredResult === "string" && candidate.structuredResult.trim()
+        ? candidate.structuredResult
+        : null,
+    validationFindings:
+      typeof candidate.validationFindings === "string" && candidate.validationFindings.trim()
+        ? candidate.validationFindings
+        : null,
+    repairCount:
+      typeof candidate.repairCount === "number" && Number.isInteger(candidate.repairCount) && candidate.repairCount >= 0
+        ? candidate.repairCount
+        : 0,
+    activityLog: Array.isArray(candidate.activityLog)
+      ? candidate.activityLog.flatMap((entry) => {
+          if (!entry || typeof entry !== "object") {
+            return [];
+          }
+
+          const activity = entry as Partial<WorkflowActivity>;
+
+          if (
+            typeof activity.id !== "string" ||
+            typeof activity.at !== "string" ||
+            !activity.text ||
+            typeof activity.text !== "string"
+          ) {
+            return [];
+          }
+
+          return [
+            {
+              id: activity.id,
+              at: activity.at,
+              stage:
+                activity.stage === "planning" ||
+                activity.stage === "execution" ||
+                activity.stage === "validation" ||
+                activity.stage === "done"
+                  ? activity.stage
+                  : "done",
+              text: activity.text
+            }
+          ];
+        })
+      : [],
+    updatedAt: typeof candidate.updatedAt === "string" && candidate.updatedAt.trim() ? candidate.updatedAt : new Date().toISOString()
+  };
+}
+
 function createUserId() {
   if (typeof crypto !== "undefined" && "randomUUID" in crypto) {
     return crypto.randomUUID().replace(/-/g, "_");
@@ -133,6 +257,18 @@ function isUiMessage(message: unknown): message is UiMessage {
     (candidate.role === "user" || candidate.role === "assistant") &&
     typeof candidate.content === "string"
   );
+}
+
+function getLatestAssistantMeta(messages: UiMessage[]) {
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index];
+
+    if (message.role === "assistant" && message.meta) {
+      return message.meta;
+    }
+  }
+
+  return null;
 }
 
 function isSupportedAttachmentName(name: string) {
@@ -235,6 +371,7 @@ function loadLegacyStoredState(): StoredChatState | null {
 
       return {
         messages,
+        workflow: createDefaultWorkflow(),
         contextTokens: Math.max(0, contextTokens),
         contextTokensExact:
           typeof stored.contextTokensExact === "boolean"
@@ -242,7 +379,8 @@ function loadLegacyStoredState(): StoredChatState | null {
             : derivedContextTokens.contextTokensExact,
         conversationTokens: conversationTokensInfo.conversationTokens,
         conversationTokensExact: conversationTokensInfo.conversationTokensExact,
-        contextWindowTokens
+        contextWindowTokens,
+        updatedAt: typeof stored.updatedAt === "string" ? stored.updatedAt : new Date().toISOString()
       };
     }
 
@@ -252,11 +390,13 @@ function loadLegacyStoredState(): StoredChatState | null {
 
     return {
       messages,
+      workflow: createDefaultWorkflow(),
       contextTokens: derivedContextTokens.contextTokens,
       contextTokensExact: derivedContextTokens.contextTokensExact,
       conversationTokens: conversationTokensInfo.conversationTokens,
       conversationTokensExact: conversationTokensInfo.conversationTokensExact,
-      contextWindowTokens: DEFAULT_CONTEXT_WINDOW_TOKENS
+      contextWindowTokens: DEFAULT_CONTEXT_WINDOW_TOKENS,
+      updatedAt: new Date().toISOString()
     };
   } catch {
     return null;
@@ -291,6 +431,55 @@ function formatAssistantMeta(meta: ResponseMeta) {
   return `${formatLatency(meta.latencyMs)} · вход контекста ${formatNumber(
     meta.promptTokens
   )} ток · ответ ${formatNumber(meta.completionTokens)} ток · всего ${formatNumber(meta.totalTokens)} ток`;
+}
+
+function getWorkflowStageLabel(stage: WorkflowStage) {
+  switch (stage) {
+    case "planning":
+      return "Планирование";
+    case "execution":
+      return "Исполнение";
+    case "validation":
+      return "Валидация";
+    case "done":
+      return "Готово";
+  }
+}
+
+function getWorkflowStepLabel(step: WorkflowStep) {
+  switch (step) {
+    case "idle":
+      return "ожидание";
+    case "planning":
+      return "планирование";
+    case "execution":
+      return "исполнение";
+    case "validation":
+      return "проверка";
+  }
+}
+
+function parseSseBlock(block: string) {
+  let event = "message";
+  const dataLines: string[] = [];
+
+  for (const rawLine of block.split(/\r?\n/)) {
+    if (rawLine.startsWith("event:")) {
+      event = rawLine.slice(6).trim();
+      continue;
+    }
+
+    if (rawLine.startsWith("data:")) {
+      dataLines.push(rawLine.slice(5).trimStart());
+    }
+  }
+
+  const dataText = dataLines.join("\n");
+
+  return {
+    event,
+    data: dataText.trim().length > 0 ? JSON.parse(dataText) : null
+  };
 }
 
 async function requestJson<T>(input: RequestInfo | URL, init: RequestInit, fallbackError: string) {
@@ -336,12 +525,14 @@ export default function App() {
   const [contextWindowTokens, setContextWindowTokens] = useState<number | null>(
     DEFAULT_CONTEXT_WINDOW_TOKENS
   );
+  const [workflow, setWorkflow] = useState<WorkflowState>(createDefaultWorkflow);
   const [model, setModel] = useState("deepseek-v4-flash");
   const [draft, setDraft] = useState("");
   const [selectedAttachment, setSelectedAttachment] = useState<UiAttachment | null>(null);
   const [isSending, setIsSending] = useState(false);
   const [isLoadingHistory, setIsLoadingHistory] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [liveActivities, setLiveActivities] = useState<WorkflowActivity[]>([]);
   const endRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const attachmentInputRef = useRef<HTMLInputElement | null>(null);
@@ -349,14 +540,20 @@ export default function App() {
 
   const hasMessages = messages.length > 0;
   const isBusy = isSending || isLoadingHistory;
+  const canCompose = !isBusy && (workflow.stage === "planning" || workflow.stage === "done");
 
   function applyChatState(state: StoredChatState) {
     setMessages(state.messages);
+    setWorkflow(state.workflow ?? createDefaultWorkflow());
     setContextTokens(state.contextTokens);
     setContextTokensExact(state.contextTokensExact);
     setConversationTokens(state.conversationTokens);
     setConversationTokensExact(state.conversationTokensExact);
     setContextWindowTokens(state.contextWindowTokens);
+    const latestMeta = getLatestAssistantMeta(state.messages);
+    if (latestMeta) {
+      setModel(latestMeta.model);
+    }
   }
 
   useEffect(() => {
@@ -413,6 +610,7 @@ export default function App() {
 
         if (isCurrent) {
           applyChatState(chatState);
+          setLiveActivities([]);
         }
       } catch (caughtError) {
         const message =
@@ -437,7 +635,7 @@ export default function App() {
 
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
-  }, [messages, isSending, isLoadingHistory]);
+  }, [messages, isSending, isLoadingHistory, liveActivities, workflow.stage]);
 
   async function handleAttachmentChange(event: ChangeEvent<HTMLInputElement>) {
     const input = event.currentTarget;
@@ -447,7 +645,7 @@ export default function App() {
 
     input.value = "";
 
-    if (!file || isBusy) {
+    if (!file || !canCompose) {
       return;
     }
 
@@ -482,7 +680,7 @@ export default function App() {
   }
 
   function openAttachmentPicker() {
-    if (isBusy) {
+    if (!canCompose) {
       return;
     }
 
@@ -503,7 +701,7 @@ export default function App() {
     const content = draft.trim();
     const attachment = selectedAttachment;
 
-    if ((!content && !attachment) || isBusy) {
+    if ((!content && !attachment) || !canCompose) {
       return;
     }
 
@@ -518,44 +716,132 @@ export default function App() {
     setSelectedAttachment(null);
     setError(null);
     setMessages((current) => [...current, userMessage]);
+    setLiveActivities([]);
     setIsSending(true);
 
+    let receivedState = false;
+
     try {
-      const chatState = await requestJson<StoredChatState>(
-        "/api/chat",
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json"
-          },
-          body: JSON.stringify({
-            userId,
-            content,
-            attachments: attachment ? [attachment] : []
-          })
+      const response = await fetch("/api/chat/stream", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "text/event-stream"
         },
-        "Не удалось получить ответ DeepSeek."
-      );
-      const lastAssistantMessage = [...chatState.messages]
-        .reverse()
-        .find((message) => message.role === "assistant" && message.meta);
+        body: JSON.stringify({
+          userId,
+          content,
+          attachments: attachment ? [attachment] : []
+        })
+      });
 
-      applyChatState(chatState);
-
-      if (lastAssistantMessage?.meta) {
-        setModel(lastAssistantMessage.meta.model);
+      if (!response.body) {
+        throw new Error("Не удалось получить поток ответа DeepSeek.");
       }
+
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+
+      while (true) {
+        const { value, done } = await reader.read();
+        buffer += decoder.decode(value ?? new Uint8Array(), { stream: !done });
+
+        let separatorIndex = buffer.indexOf("\n\n");
+        while (separatorIndex >= 0) {
+          const rawEvent = buffer.slice(0, separatorIndex);
+          buffer = buffer.slice(separatorIndex + 2);
+          separatorIndex = buffer.indexOf("\n\n");
+
+          if (!rawEvent.trim()) {
+            continue;
+          }
+
+          let parsedEvent: { event: string; data: unknown };
+          try {
+            parsedEvent = parseSseBlock(rawEvent);
+          } catch {
+            continue;
+          }
+
+          switch (parsedEvent.event) {
+            case "workflow": {
+              const candidate = parsedEvent.data as { workflow?: WorkflowState };
+              if (candidate.workflow) {
+                setWorkflow(normalizeWorkflow(candidate.workflow));
+              }
+              break;
+            }
+            case "activity": {
+              const candidate = parsedEvent.data as { activity?: WorkflowActivity };
+              if (candidate.activity) {
+                setLiveActivities((current) => [...current, candidate.activity!].slice(-4));
+              }
+              break;
+            }
+            case "message": {
+              const candidate = parsedEvent.data as { message?: UiMessage };
+              if (candidate.message) {
+                setMessages((current) => {
+                  if (current.some((message) => message.id === candidate.message!.id)) {
+                    return current.map((message) =>
+                      message.id === candidate.message!.id ? candidate.message! : message
+                    );
+                  }
+
+                  return [...current, candidate.message!];
+                });
+              }
+              break;
+            }
+            case "state": {
+              const candidate = parsedEvent.data as { state?: StoredChatState };
+              if (candidate.state) {
+                receivedState = true;
+                applyChatState(candidate.state);
+              }
+              break;
+            }
+            case "error": {
+              const candidate = parsedEvent.data as { error?: string };
+              throw new Error(candidate.error || "Не удалось получить ответ DeepSeek.");
+            }
+            case "done": {
+              const candidate = parsedEvent.data as { state?: StoredChatState };
+              if (candidate.state) {
+                receivedState = true;
+                applyChatState(candidate.state);
+              }
+              break;
+            }
+            default:
+              break;
+          }
+        }
+
+        if (done) {
+          break;
+        }
+      }
+
+      if (!response.ok) {
+        throw new Error("Не удалось получить ответ DeepSeek.");
+      }
+
     } catch (caughtError) {
       const message =
         caughtError instanceof Error ? caughtError.message : "Не удалось получить ответ DeepSeek.";
 
       setError(message);
-      setMessages((current) => current.filter((messageItem) => messageItem.id !== userMessage.id));
-      setDraft(content);
-      setSelectedAttachment(attachment);
+      if (!receivedState) {
+        setMessages((current) => current.filter((messageItem) => messageItem.id !== userMessage.id));
+        setDraft(content);
+        setSelectedAttachment(attachment);
+      }
       inputRef.current?.focus();
     } finally {
       setIsSending(false);
+      setLiveActivities([]);
     }
   }
 
@@ -578,14 +864,18 @@ export default function App() {
 
     const previousState: StoredChatState = {
       messages,
+      workflow,
       contextTokens,
       contextTokensExact,
       conversationTokens,
       conversationTokensExact,
-      contextWindowTokens
+      contextWindowTokens,
+      updatedAt: new Date().toISOString()
     };
 
     setMessages([]);
+    setWorkflow(createDefaultWorkflow());
+    setLiveActivities([]);
     setContextTokens(0);
     setContextTokensExact(true);
     setConversationTokens(0);
@@ -633,7 +923,10 @@ export default function App() {
           </div>
           <div className="chat-title">
             <h1>DeepSeek</h1>
-            <span>{isLoadingHistory ? "загрузка истории..." : isSending ? "печатает..." : "API chat"}</span>
+            <span>{isLoadingHistory ? "загрузка истории..." : isSending ? "обновление workflow..." : "API chat"}</span>
+            <div className={`workflow-stage-chip workflow-stage-chip--${workflow.stage}`}>
+              {getWorkflowStageLabel(workflow.stage)}
+            </div>
           </div>
           <button
             className="icon-button"
@@ -695,10 +988,18 @@ export default function App() {
 
           {isSending && (
             <article className="message-row assistant">
-              <div className="message-bubble typing-bubble" aria-label="DeepSeek отвечает">
-                <span />
-                <span />
-                <span />
+              <div className="message-bubble workflow-live-panel" aria-label="Live activity">
+                <div className="workflow-live-title">Активность</div>
+                <div className="workflow-live-status">
+                  {getWorkflowStageLabel(workflow.stage)} · {getWorkflowStepLabel(workflow.currentStep)}
+                </div>
+                <div className="workflow-live-list">
+                  {(liveActivities.length > 0 ? liveActivities : workflow.activityLog.slice(-3)).map((activity) => (
+                    <div key={activity.id} className="workflow-live-item">
+                      {activity.text}
+                    </div>
+                  ))}
+                </div>
               </div>
             </article>
           )}
@@ -711,6 +1012,27 @@ export default function App() {
             {error}
           </div>
         )}
+
+        <div className="workflow-panel" aria-label="Workflow status">
+          <div className="workflow-panel-row">
+            <span className="workflow-panel-label">Стадия</span>
+            <span className={`workflow-stage-chip workflow-stage-chip--${workflow.stage}`}>
+              {getWorkflowStageLabel(workflow.stage)}
+            </span>
+          </div>
+          <div className="workflow-panel-row">
+            <span className="workflow-panel-label">Шаг</span>
+            <span>{getWorkflowStepLabel(workflow.currentStep)}</span>
+          </div>
+          <div className="workflow-panel-action">{workflow.expectedAction}</div>
+          {(isSending ? liveActivities : workflow.activityLog.slice(-3)).length > 0 && (
+            <div className="workflow-panel-activity">
+              {(isSending ? liveActivities : workflow.activityLog.slice(-3)).map((activity) => (
+                <div key={activity.id}>{activity.text}</div>
+              ))}
+            </div>
+          )}
+        </div>
 
         <div className="context-meter" aria-label="Заполнение контекста">
           <div className="context-meter-row">
@@ -763,14 +1085,14 @@ export default function App() {
               onKeyDown={handleKeyDown}
               placeholder="Сообщение"
               rows={1}
-              disabled={isBusy}
+              disabled={!canCompose}
               aria-label="Сообщение"
             />
             <button
               className="icon-button attachment-button"
               type="button"
               onClick={openAttachmentPicker}
-              disabled={isBusy}
+              disabled={!canCompose}
               aria-label="Прикрепить файл"
               title="Прикрепить файл"
               >
@@ -779,7 +1101,7 @@ export default function App() {
             <button
               className="send-button"
               type="submit"
-              disabled={(!draft.trim() && !selectedAttachment) || isBusy}
+              disabled={(!draft.trim() && !selectedAttachment) || !canCompose}
               aria-label="Отправить сообщение"
               title="Отправить сообщение"
             >
@@ -792,7 +1114,7 @@ export default function App() {
             type="file"
             accept={ATTACHMENT_ACCEPT}
             onChange={handleAttachmentChange}
-            disabled={isBusy}
+            disabled={!canCompose}
             tabIndex={-1}
             aria-hidden="true"
           />
