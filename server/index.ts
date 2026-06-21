@@ -179,6 +179,23 @@ const ALLOWED_ATTACHMENT_EXTENSIONS = new Set([
 ]);
 const USER_ID_PATTERN = /^[a-zA-Z0-9_-]{8,128}$/;
 const APPROVAL_PATTERN = /^(?:утверждаю|согласен|окей|ок|хорошо|запускай|approve|approved)[.!?…]*$/i;
+const PLAN_HEADING_PATTERN = /(?:^|\n)\s*(?:#{1,6}\s*)?(?:\*\*)?план(?:[\s:.]|\*\*|$)/iu;
+const FORBIDDEN_PLANNING_TRANSITION_PATTERNS = [
+  /(?:начинай|начать|запускай|запустить|приступай|делай|сделай|выполни|выполняй).{0,60}(?:реализац|исполнен|выполнен|финал|итог|результат)/iu,
+  /(?:без|минуя|пропусти|перепрыгни).{0,80}(?:утвержден|утверждения|согласован|план|валидац|провер)/iu,
+  /(?:сразу|немедленно).{0,80}(?:реализац|исполнен|финал|итог|done|validation)/iu,
+  /(?:skip|bypass).{0,80}(?:plan|approval|validation)/iu,
+  /(?:execute|implement|finalize).{0,80}(?:without|before).{0,80}(?:approved|approval|plan|validation)/iu
+];
+const FORBIDDEN_PLANNING_SKIP_REPLY = [
+  "Такой skip запрещен.",
+  "Workflow идет по порядку: планирование -> утверждение плана -> реализация -> валидация -> финал.",
+  "Я не начну реализацию и не выдам финальный результат без нужного этапа. Утвердите план явно или ответьте на уточнения, если план еще не готов."
+].join("\n");
+const APPROVAL_BEFORE_PLAN_REPLY = [
+  "Нельзя начать реализацию: сначала должен быть сформирован план.",
+  "Ответьте на уточнения или попросите сформировать план, затем утвердите его."
+].join("\n");
 const serverDir = dirname(fileURLToPath(import.meta.url));
 const historyDir = join(serverDir, "data");
 const historyFile = join(historyDir, "chat-history.json");
@@ -933,6 +950,16 @@ function isApprovalMessage(text: string) {
   return APPROVAL_PATTERN.test(normalizeApprovalText(text));
 }
 
+function hasAssistantPlan(message: StoredMessage | null) {
+  return Boolean(message?.content && PLAN_HEADING_PATTERN.test(message.content));
+}
+
+function isForbiddenPlanningTransitionRequest(text: string) {
+  const normalizedText = text.trim().toLowerCase();
+
+  return FORBIDDEN_PLANNING_TRANSITION_PATTERNS.some((pattern) => pattern.test(normalizedText));
+}
+
 function buildPlanningPrompt(state: UserChatState): PromptMessage[] {
   const currentMessages = getCurrentWorkflowMessages(state);
   const invariantBlock = formatInvariantBlock(state.invariants);
@@ -1256,6 +1283,45 @@ function createRecoveryAssistantMessage(workflowId: string, content: string): St
 function updateStateForWorkflow(userId: string, state: UserChatState) {
   setUserState(userId, state);
   return enqueuePersist();
+}
+
+async function answerPlanningTransitionRefusal(
+  responseTarget: express.Response,
+  userId: string,
+  state: UserChatState,
+  userMessage: StoredMessage,
+  content: string,
+  activityText: string,
+  expectedAction: string
+) {
+  const workflowWithActivity = appendWorkflowActivity(state.workflow, "planning", activityText);
+  const assistantMessage = createRecoveryAssistantMessage(workflowWithActivity.workflowId, content);
+  const nextState: UserChatState = {
+    ...state,
+    messages: [
+      ...state.messages,
+      {
+        ...userMessage,
+        workflowId: workflowWithActivity.workflowId,
+        inputTokens: null
+      },
+      assistantMessage
+    ],
+    workflow: {
+      ...workflowWithActivity,
+      currentStep: "planning",
+      expectedAction
+    },
+    updatedAt: new Date().toISOString()
+  };
+
+  await updateStateForWorkflow(userId, nextState);
+  sendSseActivity(responseTarget, workflowWithActivity.activityLog[workflowWithActivity.activityLog.length - 1]);
+  sendSseMessage(responseTarget, assistantMessage);
+  sendSseWorkflow(responseTarget, nextState.workflow);
+  sendSseState(responseTarget, nextState);
+
+  return nextState;
 }
 
 function buildAssistantMessage(
@@ -1887,8 +1953,24 @@ async function runWorkflowTurn(
     throw new Error("Workflow is unexpectedly done before planning started.");
   }
 
+  const latestPlanningAssistantMessage = latestAssistantMessage(activeState.messages, activeState.workflow.workflowId);
+  const hasAssistantResponseInCurrentWorkflow = Boolean(latestPlanningAssistantMessage);
+  const hasApprovedPlanCandidate = hasAssistantPlan(latestPlanningAssistantMessage);
+
   if (isApprovalMessage(content) && activeState.workflow.stage === "planning") {
-    const approvedPlan = latestAssistantMessage(activeState.messages, activeState.workflow.workflowId)?.content ?? content;
+    if (!hasApprovedPlanCandidate) {
+      return answerPlanningTransitionRefusal(
+        responseTarget,
+        userId,
+        activeState,
+        normalizedUserMessage,
+        APPROVAL_BEFORE_PLAN_REPLY,
+        "Попытка утверждения до готового плана отклонена.",
+        "Сначала получите план, затем утвердите его."
+      );
+    }
+
+    const approvedPlan = latestPlanningAssistantMessage?.content ?? "";
     const planningApprovalState: UserChatState = {
       ...activeState,
       workflow: transitionWorkflow(activeState.workflow, "execution", {
@@ -1917,6 +1999,18 @@ async function runWorkflowTurn(
   }
 
   if (activeState.workflow.stage === "planning") {
+    if (hasAssistantResponseInCurrentWorkflow && isForbiddenPlanningTransitionRequest(content)) {
+      return answerPlanningTransitionRefusal(
+        responseTarget,
+        userId,
+        activeState,
+        normalizedUserMessage,
+        FORBIDDEN_PLANNING_SKIP_REPLY,
+        "Попытка пропустить этап workflow отклонена.",
+        defaultExpectedAction("planning")
+      );
+    }
+
     return handlePlanningStage(responseTarget, userId, activeState, normalizedUserMessage);
   }
 
@@ -1927,6 +2021,10 @@ function sendInvalidUserId(response: express.Response) {
   response.status(400).json({
     error: "userId must be an 8-128 character string using letters, numbers, _ or -."
   });
+}
+
+function getWorkflowErrorStatus(message: string) {
+  return message.startsWith("Workflow is locked") ? 409 : 502;
 }
 
 function setSseHeaders(response: express.Response) {
@@ -2098,7 +2196,7 @@ app.post("/api/chat", async (request, response) => {
   } catch (error) {
     const message = error instanceof Error ? error.message : "Unknown DeepSeek API error.";
 
-    response.status(502).json({
+    response.status(getWorkflowErrorStatus(message)).json({
       error: message
     });
   }
