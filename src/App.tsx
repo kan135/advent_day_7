@@ -1,4 +1,4 @@
-import { Paperclip, Send, Trash2, X } from "lucide-react";
+import { ExternalLink, Github, Paperclip, Play, RefreshCw, Send, Trash2, X } from "lucide-react";
 import { ChangeEvent, FormEvent, KeyboardEvent, useEffect, useRef, useState } from "react";
 
 type Role = "user" | "assistant";
@@ -21,6 +21,23 @@ type ResponseMeta = {
   model: string;
 };
 
+type GitHubRepoContext = {
+  owner: string;
+  repo: string;
+  fullName: string;
+  description: string | null;
+  htmlUrl: string;
+  stars: number;
+  forks: number;
+  openIssues: number;
+  language: string | null;
+  defaultBranch: string;
+  visibility: "public" | "private" | "internal";
+  private: boolean;
+  updatedAt: string;
+  pushedAt: string;
+};
+
 type UiMessage = {
   id: string;
   role: Role;
@@ -28,6 +45,7 @@ type UiMessage = {
   attachments?: UiAttachment[];
   inputTokens?: number | null;
   meta?: ResponseMeta;
+  githubContext?: GitHubRepoContext;
 };
 
 type HealthResponse = {
@@ -44,6 +62,21 @@ type StoredChatState = {
   conversationTokensExact: boolean;
   contextWindowTokens: number | null;
   updatedAt?: string;
+};
+
+type McpToolsResponse = {
+  connected: boolean;
+  tools: Array<{
+    name: string;
+    title: string | null;
+    description: string | null;
+    inputSchema: Record<string, unknown> | null;
+    outputSchema: Record<string, unknown> | null;
+  }>;
+};
+
+type McpGitHubRepoResponse = {
+  context: GitHubRepoContext;
 };
 
 const LEGACY_STORAGE_KEY = "deepseek-telegram-chat:messages";
@@ -108,6 +141,10 @@ function createUserId() {
   }
 
   return createId().replace(/-/g, "_");
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
 function getOrCreateUserId() {
@@ -293,6 +330,55 @@ function formatAssistantMeta(meta: ResponseMeta) {
   )} ток · ответ ${formatNumber(meta.completionTokens)} ток · всего ${formatNumber(meta.totalTokens)} ток`;
 }
 
+function formatGithubContextLine(context: NonNullable<UiMessage["githubContext"]>) {
+  const stats = [
+    `★ ${formatNumber(context.stars)}`,
+    `forks ${formatNumber(context.forks)}`,
+    `issues ${formatNumber(context.openIssues)}`
+  ];
+
+  if (context.language) {
+    stats.push(context.language);
+  }
+
+  stats.push(context.defaultBranch);
+
+  return stats.join(" · ");
+}
+
+function formatToolInputParams(tool: McpToolsResponse["tools"][number]) {
+  const schema = isRecord(tool.inputSchema) ? tool.inputSchema : null;
+  const properties = schema && isRecord(schema.properties) ? schema.properties : null;
+
+  if (properties) {
+    const names = Object.keys(properties).filter((name) => name.trim().length > 0);
+
+    if (names.length > 0) {
+      return names.join(", ");
+    }
+  }
+
+  if (tool.name === "github_get_repo") {
+    return "owner, repo";
+  }
+
+  return "н/д";
+}
+
+function formatGithubRepoPreview(context: GitHubRepoContext) {
+  return [
+    { label: "fullName", value: context.fullName },
+    { label: "description", value: context.description ?? "нет" },
+    { label: "stars", value: formatNumber(context.stars) },
+    { label: "forks", value: formatNumber(context.forks) },
+    { label: "openIssues", value: formatNumber(context.openIssues) },
+    { label: "language", value: context.language ?? "нет" },
+    { label: "defaultBranch", value: context.defaultBranch },
+    { label: "visibility", value: context.visibility },
+    { label: "htmlUrl", value: context.htmlUrl }
+  ];
+}
+
 async function requestJson<T>(input: RequestInfo | URL, init: RequestInit, fallbackError: string) {
   const response = await fetch(input, init);
   const rawBody = await response.text();
@@ -339,6 +425,18 @@ export default function App() {
   const [model, setModel] = useState("deepseek-v4-flash");
   const [draft, setDraft] = useState("");
   const [selectedAttachment, setSelectedAttachment] = useState<UiAttachment | null>(null);
+  const [githubContextEnabled, setGithubContextEnabled] = useState(false);
+  const [githubOwner, setGithubOwner] = useState("");
+  const [githubRepo, setGithubRepo] = useState("");
+  const [mcpToolsStatus, setMcpToolsStatus] = useState<"idle" | "loading" | "ready" | "error">("idle");
+  const [mcpToolsError, setMcpToolsError] = useState<string | null>(null);
+  const [mcpToolsConnected, setMcpToolsConnected] = useState(false);
+  const [mcpTools, setMcpTools] = useState<McpToolsResponse["tools"]>([]);
+  const [isMcpToolsLoading, setIsMcpToolsLoading] = useState(false);
+  const [githubRepoPreview, setGithubRepoPreview] = useState<GitHubRepoContext | null>(null);
+  const [githubRepoPreviewStatus, setGithubRepoPreviewStatus] = useState<"idle" | "loading" | "ready" | "error">("idle");
+  const [githubRepoPreviewError, setGithubRepoPreviewError] = useState<string | null>(null);
+  const [isGithubRepoPreviewLoading, setIsGithubRepoPreviewLoading] = useState(false);
   const [isSending, setIsSending] = useState(false);
   const [isLoadingHistory, setIsLoadingHistory] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -497,11 +595,88 @@ export default function App() {
     }
   }
 
+  async function checkMcpTools() {
+    if (isMcpToolsLoading) {
+      return;
+    }
+
+    setIsMcpToolsLoading(true);
+    setMcpToolsStatus("loading");
+    setMcpToolsError(null);
+
+    try {
+      const response = await requestJson<McpToolsResponse>(
+        "/api/mcp/tools",
+        {},
+        "Не удалось проверить MCP tools."
+      );
+
+      setMcpTools(response.tools);
+      setMcpToolsConnected(response.connected);
+      setMcpToolsStatus("ready");
+    } catch (caughtError) {
+      const message =
+        caughtError instanceof Error ? caughtError.message : "Не удалось проверить MCP tools.";
+
+      setMcpTools([]);
+      setMcpToolsConnected(false);
+      setMcpToolsStatus("error");
+      setMcpToolsError(message);
+    } finally {
+      setIsMcpToolsLoading(false);
+    }
+  }
+
+  async function callGithubRepoTool() {
+    if (isGithubRepoPreviewLoading) {
+      return;
+    }
+
+    const owner = githubOwner.trim();
+    const repo = githubRepo.trim();
+
+    setIsGithubRepoPreviewLoading(true);
+    setGithubRepoPreviewStatus("loading");
+    setGithubRepoPreviewError(null);
+
+    try {
+      const response = await requestJson<McpGitHubRepoResponse>(
+        "/api/mcp/github-repo",
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json"
+          },
+          body: JSON.stringify({ owner, repo })
+        },
+        "Не удалось вызвать github_get_repo."
+      );
+
+      setGithubRepoPreview(response.context);
+      setGithubRepoPreviewStatus("ready");
+    } catch (caughtError) {
+      const message =
+        caughtError instanceof Error ? caughtError.message : "Не удалось вызвать github_get_repo.";
+
+      setGithubRepoPreview(null);
+      setGithubRepoPreviewStatus("error");
+      setGithubRepoPreviewError(message);
+    } finally {
+      setIsGithubRepoPreviewLoading(false);
+    }
+  }
+
   async function sendMessage(event?: FormEvent<HTMLFormElement>) {
     event?.preventDefault();
 
     const content = draft.trim();
     const attachment = selectedAttachment;
+    const githubRepoInput = githubContextEnabled
+      ? {
+          owner: githubOwner.trim(),
+          repo: githubRepo.trim()
+        }
+      : undefined;
 
     if ((!content && !attachment) || isBusy) {
       return;
@@ -531,7 +706,8 @@ export default function App() {
           body: JSON.stringify({
             userId,
             content,
-            attachments: attachment ? [attachment] : []
+            attachments: attachment ? [attachment] : [],
+            githubRepo: githubRepoInput
           })
         },
         "Не удалось получить ответ DeepSeek."
@@ -681,6 +857,21 @@ export default function App() {
                     ))}
                   </div>
                 ) : null}
+                {message.githubContext && (
+                  <a
+                    className="github-context-chip"
+                    href={message.githubContext.htmlUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    title={message.githubContext.description ?? message.githubContext.fullName}
+                  >
+                    <Github size={14} strokeWidth={2.1} />
+                    <span className="github-context-chip-name">{message.githubContext.fullName}</span>
+                    <span className="github-context-chip-meta">
+                      {formatGithubContextLine(message.githubContext)}
+                    </span>
+                  </a>
+                )}
                 {message.role === "user" && (
                   <div className="message-meta">{formatUserMeta(message.inputTokens)}</div>
                 )}
@@ -711,6 +902,142 @@ export default function App() {
             {error}
           </div>
         )}
+
+        <div className="github-context-panel">
+          <div className="github-context-toolbar">
+            <label className="github-context-toggle">
+              <input
+                type="checkbox"
+                checked={githubContextEnabled}
+                onChange={(event) => setGithubContextEnabled(event.target.checked)}
+                disabled={isBusy}
+              />
+              <span>добавить GitHub-контекст</span>
+            </label>
+            <button
+              className="github-context-action"
+              type="button"
+              onClick={checkMcpTools}
+              disabled={isMcpToolsLoading}
+              aria-label="Проверить MCP tools"
+              title="Проверить MCP tools"
+            >
+              <RefreshCw size={15} strokeWidth={2.2} />
+              <span>{isMcpToolsLoading ? "Проверка..." : "Проверить MCP tools"}</span>
+            </button>
+          </div>
+
+          <div className="github-context-fields">
+            <input
+              className="github-context-input"
+              type="text"
+              value={githubOwner}
+              onChange={(event) => setGithubOwner(event.target.value)}
+              placeholder="owner"
+              spellCheck={false}
+              autoCapitalize="off"
+              autoComplete="off"
+              disabled={isBusy || isGithubRepoPreviewLoading}
+              aria-label="GitHub owner"
+            />
+            <input
+              className="github-context-input"
+              type="text"
+              value={githubRepo}
+              onChange={(event) => setGithubRepo(event.target.value)}
+              placeholder="repo"
+              spellCheck={false}
+              autoCapitalize="off"
+              autoComplete="off"
+              disabled={isBusy || isGithubRepoPreviewLoading}
+              aria-label="GitHub repository"
+            />
+            <button
+              className="github-context-action github-context-action--primary"
+              type="button"
+              onClick={callGithubRepoTool}
+              disabled={isGithubRepoPreviewLoading || !githubOwner.trim() || !githubRepo.trim()}
+              aria-label="Вызвать github_get_repo"
+              title="Вызвать github_get_repo"
+            >
+              <Play size={15} strokeWidth={2.2} />
+              <span>{isGithubRepoPreviewLoading ? "Вызов..." : "Вызвать github_get_repo"}</span>
+            </button>
+          </div>
+
+          <div className={`github-context-status ${mcpToolsStatus}`}>
+            {mcpToolsStatus === "ready"
+              ? `${mcpToolsConnected ? "connected" : "disconnected"} · ${
+                  mcpTools.length
+                    ? mcpTools
+                        .map((tool) =>
+                          tool.inputSchema ? `${tool.name} (${formatToolInputParams(tool)})` : tool.name
+                        )
+                        .join(", ")
+                    : "нет tools"
+                }`
+              : mcpToolsStatus === "loading"
+                ? "MCP tools: проверка..."
+                : mcpToolsStatus === "error"
+                  ? `MCP tools: ${mcpToolsError ?? "ошибка"}`
+                  : "MCP tools: нажмите кнопку проверки"}
+          </div>
+
+          {mcpToolsStatus === "ready" && mcpTools.length > 0 && (
+            <div className="github-tools-list" aria-label="MCP tools list">
+              {mcpTools.map((tool) => (
+                <div key={tool.name} className="github-tool-row">
+                  <div className="github-tool-heading">
+                    <span className="github-tool-name">{tool.name}</span>
+                    {tool.title && <span className="github-tool-title">{tool.title}</span>}
+                  </div>
+                  {tool.description && <div className="github-tool-description">{tool.description}</div>}
+                  <div className="github-tool-inputs">inputs: {formatToolInputParams(tool)}</div>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {(githubRepoPreviewStatus === "ready" || githubRepoPreviewStatus === "error") && (
+            <div
+              className={`github-repo-preview ${
+                githubRepoPreviewStatus === "error" ? "error" : "ready"
+              }`}
+              aria-live="polite"
+            >
+              {githubRepoPreviewStatus === "error" ? (
+                <div className="github-repo-preview-error">
+                  <span className="github-repo-preview-label">result</span>
+                  <span className="github-repo-preview-value">{githubRepoPreviewError}</span>
+                </div>
+              ) : githubRepoPreview ? (
+                <>
+                  <div className="github-repo-preview-header">
+                    <span className="github-repo-preview-label">result</span>
+                    <a
+                      className="github-repo-preview-link"
+                      href={githubRepoPreview.htmlUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      title={githubRepoPreview.htmlUrl}
+                    >
+                      <span>{githubRepoPreview.fullName}</span>
+                      <ExternalLink size={13} strokeWidth={2.1} />
+                    </a>
+                  </div>
+                  <dl className="github-repo-preview-grid">
+                    {formatGithubRepoPreview(githubRepoPreview).map((item) => (
+                      <div key={item.label} className="github-repo-preview-row">
+                        <dt>{item.label}</dt>
+                        <dd>{item.label === "htmlUrl" ? <a href={item.value} target="_blank" rel="noreferrer">{item.value}</a> : item.value}</dd>
+                      </div>
+                    ))}
+                  </dl>
+                </>
+              ) : null}
+            </div>
+          )}
+        </div>
 
         <div className="context-meter" aria-label="Заполнение контекста">
           <div className="context-meter-row">

@@ -5,6 +5,14 @@ import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import OpenAI from "openai";
+import {
+  callGitHubRepoTool,
+  formatGitHubRepoContextForCompletion,
+  GitHubMcpError,
+  GitHubRepoContext,
+  parseGitHubRepoInput,
+  listGitHubMcpTools
+} from "./github-mcp.js";
 
 type ChatRole = "user" | "assistant";
 
@@ -31,11 +39,14 @@ type ResponseMeta = {
   model: string;
 };
 
-type StoredMessage = ChatMessage & {
+type StoredMessage = {
   id: string;
+  role: ChatRole;
+  content: string;
   attachments?: Attachment[];
   inputTokens?: number | null;
   meta?: ResponseMeta;
+  githubContext?: GitHubRepoContext;
 };
 
 type UserChatState = {
@@ -62,6 +73,7 @@ const MODEL_CONTEXT_WINDOWS: Record<string, number> = {
 
 const DEFAULT_CONTEXT_WINDOW_TOKENS = 1_000_000;
 const DEFAULT_REQUEST_BODY_LIMIT = "25mb";
+const GITHUB_PATH_SEGMENT_PATTERN = /^[A-Za-z0-9._-]{1,100}$/;
 const ALLOWED_ATTACHMENT_EXTENSIONS = new Set([
   "txt",
   "md",
@@ -125,6 +137,10 @@ function isValidUserId(value: unknown): value is string {
 
 function parseUserId(value: unknown) {
   return isValidUserId(value) ? value : null;
+}
+
+function isValidGithubPathSegment(value: unknown): value is string {
+  return typeof value === "string" && GITHUB_PATH_SEGMENT_PATTERN.test(value.trim());
 }
 
 function isChatMessage(value: unknown): value is ChatMessage {
@@ -201,6 +217,46 @@ function normalizeAttachmentList(value: unknown) {
     const normalized = normalizeAttachment(attachment);
     return normalized ? [normalized] : [];
   }).slice(0, 1);
+}
+
+function normalizeGithubContext(value: unknown): GitHubRepoContext | undefined {
+  if (!isRecord(value)) {
+    return undefined;
+  }
+
+  const owner = typeof value.owner === "string" ? value.owner.trim() : "";
+  const repo = typeof value.repo === "string" ? value.repo.trim() : "";
+
+  if (!isValidGithubPathSegment(owner) || !isValidGithubPathSegment(repo)) {
+    return undefined;
+  }
+
+  return {
+    owner,
+    repo,
+    fullName: typeof value.fullName === "string" && value.fullName.trim() ? value.fullName.trim() : `${owner}/${repo}`,
+    description: typeof value.description === "string" ? value.description : null,
+    htmlUrl:
+      typeof value.htmlUrl === "string" && value.htmlUrl.trim()
+        ? value.htmlUrl.trim()
+        : `https://github.com/${owner}/${repo}`,
+    stars: typeof value.stars === "number" && Number.isInteger(value.stars) && value.stars >= 0 ? value.stars : 0,
+    forks: typeof value.forks === "number" && Number.isInteger(value.forks) && value.forks >= 0 ? value.forks : 0,
+    openIssues:
+      typeof value.openIssues === "number" && Number.isInteger(value.openIssues) && value.openIssues >= 0
+        ? value.openIssues
+        : 0,
+    language: typeof value.language === "string" ? value.language : null,
+    defaultBranch:
+      typeof value.defaultBranch === "string" && value.defaultBranch.trim() ? value.defaultBranch.trim() : "main",
+    visibility:
+      value.visibility === "public" || value.visibility === "private" || value.visibility === "internal"
+        ? value.visibility
+        : "public",
+    private: value.private === true,
+    updatedAt: typeof value.updatedAt === "string" && value.updatedAt.trim() ? value.updatedAt.trim() : new Date().toISOString(),
+    pushedAt: typeof value.pushedAt === "string" && value.pushedAt.trim() ? value.pushedAt.trim() : new Date().toISOString()
+  };
 }
 
 function validateIncomingAttachments(value: unknown) {
@@ -293,7 +349,8 @@ function normalizeStoredMessage(value: unknown): StoredMessage | null {
     content,
     attachments: attachments.length > 0 ? attachments : undefined,
     inputTokens: normalizeNullableNumber(value.inputTokens),
-    meta: normalizeMeta(value.meta)
+    meta: normalizeMeta(value.meta),
+    githubContext: normalizeGithubContext(value.githubContext)
   };
 }
 
@@ -477,28 +534,41 @@ function formatAttachmentForCompletion(attachment: Attachment) {
 }
 
 function toCompletionMessages(messages: StoredMessage[]): ChatMessage[] {
-  return messages.map((message) => {
-    if (message.role !== "user" || !message.attachments?.length) {
-      return {
+  const completionMessages: ChatMessage[] = [];
+
+  for (const message of messages) {
+    if (message.role !== "user") {
+      completionMessages.push({
         role: message.role,
         content: message.content
-      };
+      });
+      continue;
     }
 
-    const contentParts = [message.content.trim(), ...message.attachments.map(formatAttachmentForCompletion)].filter(
-      (part) => part.length > 0
-    );
+    const contentParts = [message.content.trim(), ...(message.attachments ?? []).map(formatAttachmentForCompletion)];
 
-    return {
+    if (message.githubContext) {
+      contentParts.push(formatGitHubRepoContextForCompletion(message.githubContext));
+    }
+
+    completionMessages.push({
       role: message.role,
-      content: contentParts.join("\n\n")
-    };
-  });
+      content: contentParts.filter((part) => part.length > 0).join("\n\n")
+    });
+  }
+
+  return completionMessages;
 }
 
 function sendInvalidUserId(response: express.Response) {
   response.status(400).json({
     error: "userId must be an 8-128 character string using letters, numbers, _ or -."
+  });
+}
+
+function sendInvalidGithubRepo(response: express.Response) {
+  response.status(400).json({
+    error: "owner and repo must be 1-100 character GitHub path segments using letters, numbers, dot, underscore, or hyphen."
   });
 }
 
@@ -509,6 +579,52 @@ app.get("/api/health", (_request, response) => {
     configured: Boolean(apiKey),
     contextWindowTokens
   });
+});
+
+app.get("/api/mcp/tools", async (_request, response) => {
+  try {
+    const tools = await listGitHubMcpTools();
+
+    response.json({
+      connected: tools.connected,
+      tools: tools.tools
+    });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "Не удалось подключиться к MCP.";
+
+    response.status(502).json({
+      error: message
+    });
+  }
+});
+
+app.post("/api/mcp/github-repo", async (request, response) => {
+  const githubRepo = parseGitHubRepoInput(request.body);
+
+  if (!githubRepo) {
+    sendInvalidGithubRepo(response);
+    return;
+  }
+
+  try {
+    const githubContext = await callGitHubRepoTool(githubRepo);
+
+    response.json({
+      context: githubContext
+    });
+  } catch (error) {
+    if (error instanceof GitHubMcpError) {
+      response.status(error.statusCode).json({
+        error: error.message
+      });
+      return;
+    }
+
+    const message = error instanceof Error ? error.message : "Не удалось получить GitHub-контекст.";
+    response.status(502).json({
+      error: message
+    });
+  }
 });
 
 app.get("/api/history", (request, response) => {
@@ -561,6 +677,7 @@ app.post("/api/chat", async (request, response) => {
   const userId = parseUserId(request.body?.userId);
   const content = typeof request.body?.content === "string" ? request.body.content.trim() : "";
   const attachmentValidation = validateIncomingAttachments(request.body?.attachments);
+  const githubRepoInput = request.body?.githubRepo;
 
   if (!userId) {
     sendInvalidUserId(response);
@@ -571,6 +688,13 @@ app.post("/api/chat", async (request, response) => {
     response.status(400).json({
       error: attachmentValidation.error
     });
+    return;
+  }
+
+  const githubRepo = githubRepoInput === undefined ? null : parseGitHubRepoInput(githubRepoInput);
+
+  if (githubRepoInput !== undefined && !githubRepo) {
+    sendInvalidGithubRepo(response);
     return;
   }
 
@@ -595,6 +719,28 @@ app.post("/api/chat", async (request, response) => {
     content,
     attachments: attachmentValidation.attachments.length > 0 ? attachmentValidation.attachments : undefined
   };
+  let githubContext: GitHubRepoContext | undefined;
+
+  try {
+    if (githubRepo) {
+      githubContext = await callGitHubRepoTool(githubRepo);
+      userMessage.githubContext = githubContext;
+    }
+  } catch (error) {
+    if (error instanceof GitHubMcpError) {
+      response.status(error.statusCode).json({
+        error: error.message
+      });
+      return;
+    }
+
+    const message = error instanceof Error ? error.message : "Не удалось получить GitHub-контекст.";
+    response.status(502).json({
+      error: message
+    });
+    return;
+  }
+
   const messages = [...currentState.messages, userMessage];
   const startedAt = performance.now();
 
@@ -649,7 +795,8 @@ app.post("/api/chat", async (request, response) => {
     };
     const userMessageWithTokens: StoredMessage = {
       ...userMessage,
-      inputTokens
+      inputTokens,
+      githubContext
     };
     const nextState: UserChatState = {
       ...currentState,

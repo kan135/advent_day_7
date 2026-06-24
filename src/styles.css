@@ -38,7 +38,7 @@ button {
 
 .chat-panel {
   display: grid;
-  grid-template-rows: auto 1fr auto auto auto;
+  grid-template-rows: auto 1fr auto auto auto auto;
   width: min(920px, 100%);
   min-height: calc(100vh - 36px);
   margin: 0 auto;
@@ -252,6 +252,43 @@ button {
   font-size: 12px;
 }
 
+.github-context-chip {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 4px 8px;
+  align-items: center;
+  max-width: 100%;
+  margin-top: 8px;
+  padding: 7px 10px;
+  border: 1px solid rgba(53, 168, 121, 0.16);
+  border-radius: 8px;
+  background: #f4faf7;
+  color: #1d2d26;
+  text-decoration: none;
+}
+
+.github-context-chip:hover {
+  background: #eef8f3;
+}
+
+.github-context-chip-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+  font-weight: 650;
+}
+
+.github-context-chip-meta {
+  grid-column: 2;
+  min-width: 0;
+  color: #5e7068;
+  font-size: 12px;
+  line-height: 1.2;
+  overflow-wrap: anywhere;
+}
+
 .attachment-chip-remove {
   display: grid;
   place-items: center;
@@ -303,6 +340,263 @@ button {
   background: #fff0ef;
   color: #8e302d;
   font-size: 14px;
+}
+
+.github-context-panel {
+  display: grid;
+  gap: 8px;
+  padding: 10px 16px;
+  border-top: 1px solid rgba(73, 94, 86, 0.12);
+  background: #fbfdfc;
+}
+
+.github-context-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.github-context-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: #33443d;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.github-context-toggle input {
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  accent-color: #35a879;
+}
+
+.github-context-fields {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+  gap: 8px;
+}
+
+.github-context-input {
+  width: 100%;
+  min-width: 0;
+  padding: 10px 12px;
+  border: 1px solid #d8e1dc;
+  border-radius: 8px;
+  outline: none;
+  color: #17251f;
+  background: #ffffff;
+  font-size: 14px;
+  transition:
+    border-color 140ms ease,
+    box-shadow 140ms ease,
+    background-color 140ms ease;
+}
+
+.github-context-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  min-height: 40px;
+  padding: 0 12px;
+  border: 1px solid #d8e1dc;
+  border-radius: 8px;
+  color: #335148;
+  background: #ffffff;
+  cursor: pointer;
+  transition:
+    background-color 140ms ease,
+    border-color 140ms ease,
+    color 140ms ease,
+    transform 140ms ease;
+}
+
+.github-context-action:hover:not(:disabled) {
+  border-color: #35a879;
+  background: #f3faf6;
+  color: #1f7c58;
+}
+
+.github-context-action--primary {
+  color: #ffffff;
+  border-color: #35a879;
+  background: #35a879;
+}
+
+.github-context-action--primary:hover:not(:disabled) {
+  border-color: #2d976c;
+  background: #2d976c;
+  color: #ffffff;
+}
+
+.github-context-action:active:not(:disabled) {
+  transform: scale(0.98);
+}
+
+.github-context-action:disabled {
+  color: #8ea099;
+  border-color: #dfe8e3;
+  background: #f3f6f4;
+  cursor: not-allowed;
+}
+
+.github-context-input:focus {
+  border-color: #35a879;
+  box-shadow: 0 0 0 3px rgba(53, 168, 121, 0.14);
+}
+
+.github-context-input:disabled {
+  color: #87968f;
+  background: #f1f5f3;
+}
+
+.github-context-status {
+  color: #60756c;
+  font-size: 12px;
+  line-height: 1.2;
+  overflow-wrap: anywhere;
+}
+
+.github-context-status.error {
+  color: #8e302d;
+}
+
+.github-context-status.ready {
+  color: #4b5f57;
+}
+
+.github-tools-list {
+  display: grid;
+  gap: 8px;
+}
+
+.github-tool-row {
+  display: grid;
+  gap: 4px;
+  padding: 9px 10px;
+  border: 1px solid rgba(53, 168, 121, 0.12);
+  border-radius: 8px;
+  background: #ffffff;
+}
+
+.github-tool-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px 8px;
+}
+
+.github-tool-name {
+  color: #173027;
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.github-tool-title {
+  color: #5f726a;
+  font-size: 12px;
+}
+
+.github-tool-description {
+  color: #51645c;
+  font-size: 12px;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.github-tool-inputs {
+  color: #5f726a;
+  font-size: 12px;
+  line-height: 1.2;
+}
+
+.github-repo-preview {
+  display: grid;
+  gap: 8px;
+  padding: 10px;
+  border: 1px solid rgba(53, 168, 121, 0.12);
+  border-radius: 8px;
+  background: #ffffff;
+}
+
+.github-repo-preview.error {
+  border-color: rgba(169, 65, 65, 0.18);
+  background: #fff8f7;
+}
+
+.github-repo-preview-header,
+.github-repo-preview-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.github-repo-preview-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  color: #1f7c58;
+  text-decoration: none;
+}
+
+.github-repo-preview-link span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.github-repo-preview-link:hover {
+  text-decoration: underline;
+}
+
+.github-repo-preview-label {
+  flex: 0 0 auto;
+  color: #5f726a;
+  font-size: 12px;
+  font-weight: 700;
+  text-transform: lowercase;
+}
+
+.github-repo-preview-value {
+  min-width: 0;
+  color: #8e302d;
+  font-size: 12px;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.github-repo-preview-grid {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+}
+
+.github-repo-preview-row {
+  display: grid;
+  grid-template-columns: 96px minmax(0, 1fr);
+  gap: 8px;
+}
+
+.github-repo-preview-row dt,
+.github-repo-preview-row dd {
+  margin: 0;
+  min-width: 0;
+  font-size: 12px;
+  line-height: 1.35;
+}
+
+.github-repo-preview-row dt {
+  color: #5f726a;
+}
+
+.github-repo-preview-row dd {
+  color: #173027;
+  overflow-wrap: anywhere;
 }
 
 .context-meter {
@@ -468,5 +762,22 @@ button {
 
   .composer {
     padding: 10px;
+  }
+
+  .github-context-panel {
+    padding: 10px;
+  }
+
+  .github-context-toolbar {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .github-context-fields {
+    grid-template-columns: 1fr;
+  }
+
+  .github-context-action--primary {
+    width: 100%;
   }
 }
