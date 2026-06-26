@@ -22,6 +22,7 @@ body {
 }
 
 button,
+input,
 textarea {
   font: inherit;
 }
@@ -38,7 +39,7 @@ button {
 
 .chat-panel {
   display: grid;
-  grid-template-rows: auto 1fr auto auto auto;
+  grid-template-rows: auto auto 1fr auto auto auto;
   width: min(920px, 100%);
   min-height: calc(100vh - 36px);
   margin: 0 auto;
@@ -89,6 +90,147 @@ button {
   display: block;
   margin-top: 2px;
   color: #6c7c74;
+  font-size: 13px;
+}
+
+.github-monitor {
+  display: grid;
+  gap: 9px;
+  padding: 12px 16px;
+  border-bottom: 1px solid rgba(73, 94, 86, 0.14);
+  background: #f7fbf9;
+}
+
+.github-monitor-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  color: #1f342b;
+  font-size: 13px;
+  font-weight: 720;
+}
+
+.github-monitor-title strong {
+  min-width: 0;
+  color: #60756c;
+  font-size: 12px;
+  font-weight: 650;
+  overflow-wrap: anywhere;
+}
+
+.github-monitor-controls {
+  display: grid;
+  grid-template-columns: minmax(110px, 0.75fr) minmax(130px, 1fr) auto;
+  gap: 8px;
+  align-items: end;
+}
+
+.github-field {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  color: #60756c;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+  text-transform: uppercase;
+}
+
+.github-field input {
+  width: 100%;
+  min-width: 0;
+  height: 34px;
+  padding: 7px 9px;
+  border: 1px solid #d8e1dc;
+  border-radius: 8px;
+  outline: none;
+  color: #17251f;
+  background: #ffffff;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.github-field input:disabled {
+  color: #6f8178;
+  background: #eef4f1;
+}
+
+.github-field input:focus {
+  border-color: #35a879;
+  box-shadow: 0 0 0 3px rgba(53, 168, 121, 0.12);
+}
+
+.github-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  justify-content: flex-end;
+}
+
+.github-action-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 34px;
+  padding: 0 10px;
+  border-radius: 8px;
+  color: #375248;
+  background: #e8f1ed;
+  font-size: 13px;
+  font-weight: 720;
+  cursor: pointer;
+  transition:
+    background-color 140ms ease,
+    color 140ms ease,
+    transform 140ms ease;
+}
+
+.github-action-button--primary {
+  color: #ffffff;
+  background: #35a879;
+}
+
+.github-action-button:hover:not(:disabled) {
+  background: #d9ebe4;
+  color: #23835f;
+}
+
+.github-action-button--primary:hover:not(:disabled) {
+  color: #ffffff;
+  background: #2d976c;
+}
+
+.github-action-button:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+.github-action-button:disabled {
+  color: #97a69f;
+  background: #edf3f0;
+  cursor: not-allowed;
+}
+
+.github-monitor-status {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+  color: #60756c;
+  font-size: 12px;
+  line-height: 1.2;
+}
+
+.github-monitor-status span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.github-monitor-error {
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: #fff0ef;
+  color: #8e302d;
   font-size: 13px;
 }
 
@@ -205,6 +347,7 @@ button {
   color: #73847c;
   font-size: 12px;
   line-height: 1.2;
+  overflow-wrap: anywhere;
 }
 
 .message-row.user .message-meta {
@@ -456,6 +599,23 @@ button {
   .chat-header {
     min-height: 62px;
     padding: 10px 12px;
+  }
+
+  .github-monitor {
+    padding: 10px;
+  }
+
+  .github-monitor-controls {
+    grid-template-columns: 1fr 1fr;
+  }
+
+  .github-actions,
+  .github-monitor-status {
+    grid-column: 1 / -1;
+  }
+
+  .github-monitor-status {
+    grid-template-columns: 1fr 1fr;
   }
 
   .message-list {

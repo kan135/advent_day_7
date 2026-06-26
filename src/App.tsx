@@ -1,4 +1,4 @@
-import { Paperclip, Send, Trash2, X } from "lucide-react";
+import { Github, Paperclip, Play, RefreshCw, Send, Square, Trash2, X } from "lucide-react";
 import { ChangeEvent, FormEvent, KeyboardEvent, useEffect, useRef, useState } from "react";
 
 type Role = "user" | "assistant";
@@ -19,6 +19,12 @@ type ResponseMeta = {
   contextTokens: number | null;
   contextWindowTokens: number | null;
   model: string;
+  origin?: string;
+  summaryJobId?: string;
+  summaryRunId?: string;
+  repo?: string;
+  branch?: string;
+  commitCount?: number;
 };
 
 type UiMessage = {
@@ -44,6 +50,47 @@ type StoredChatState = {
   conversationTokensExact: boolean;
   contextWindowTokens: number | null;
   updatedAt?: string;
+};
+
+type GithubCommitJob = {
+  id: string;
+  owner: string;
+  repo: string;
+  branch: string;
+  intervalMinutes: number;
+  lastSeenSha: string | null;
+  nextRunAt: string;
+  lastRunAt: string | null;
+};
+
+type GithubCommitRun = {
+  id: string;
+  status: "success" | "skipped" | "error";
+  newCommitCount: number;
+  startedAt: string;
+  finishedAt: string;
+  skippedReason?: string;
+  error?: string;
+};
+
+type GithubCommitSummary = {
+  id: string;
+  commitCount: number;
+  createdAt: string;
+  text: string;
+};
+
+type GithubCommitReport = {
+  job: GithubCommitJob;
+  runs: GithubCommitRun[];
+  summaries: GithubCommitSummary[];
+  latestSummary: GithubCommitSummary | null;
+  reportText: string;
+};
+
+type GithubCommitJobResponse = {
+  job: GithubCommitJob;
+  immediateRun: GithubCommitReport | null;
 };
 
 const LEGACY_STORAGE_KEY = "deepseek-telegram-chat:messages";
@@ -168,6 +215,10 @@ function deriveContextTokensInfo(messages: UiMessage[]) {
       continue;
     }
 
+    if (message.meta?.origin === "github_commit_summary") {
+      continue;
+    }
+
     hasAssistantMessages = true;
     const value = message.meta?.contextTokens ?? message.meta?.totalTokens;
 
@@ -195,6 +246,10 @@ function deriveConversationTokens(messages: UiMessage[]) {
 
   for (const message of messages) {
     if (message.role !== "assistant") {
+      continue;
+    }
+
+    if (message.meta?.origin === "github_commit_summary") {
       continue;
     }
 
@@ -279,6 +334,39 @@ function formatNumber(value: number | null) {
   return new Intl.NumberFormat("ru-RU").format(value);
 }
 
+function formatDateTime(value: string | null | undefined) {
+  if (!value) {
+    return "н/д";
+  }
+
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) {
+    return "н/д";
+  }
+
+  return new Intl.DateTimeFormat("ru-RU", {
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit"
+  }).format(date);
+}
+
+function formatRunStatus(run: GithubCommitRun | undefined) {
+  if (!run) {
+    return "запусков нет";
+  }
+
+  if (run.status === "success") {
+    return `success · ${formatNumber(run.newCommitCount)} комм.`;
+  }
+
+  if (run.status === "skipped") {
+    return "skipped · новых коммитов нет";
+  }
+
+  return `error · ${run.error ?? "ошибка GitHub API"}`;
+}
+
 function formatUserMeta(inputTokens: number | null | undefined) {
   if (typeof inputTokens === "number") {
     return `сообщение ~${formatNumber(inputTokens)} ток`;
@@ -288,6 +376,13 @@ function formatUserMeta(inputTokens: number | null | undefined) {
 }
 
 function formatAssistantMeta(meta: ResponseMeta) {
+  if (meta.origin === "github_commit_summary") {
+    const repo = meta.repo ?? "GitHub";
+    const branch = meta.branch ? ` · ${meta.branch}` : "";
+    const count = typeof meta.commitCount === "number" ? ` · ${meta.commitCount} комм.` : "";
+    return `GitHub auto-summary · ${repo}${branch}${count}`;
+  }
+
   return `${formatLatency(meta.latencyMs)} · вход контекста ${formatNumber(
     meta.promptTokens
   )} ток · ответ ${formatNumber(meta.completionTokens)} ток · всего ${formatNumber(meta.totalTokens)} ток`;
@@ -342,6 +437,12 @@ export default function App() {
   const [isSending, setIsSending] = useState(false);
   const [isLoadingHistory, setIsLoadingHistory] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [githubOwner, setGithubOwner] = useState("kan135");
+  const [githubRepo, setGithubRepo] = useState("advent_day_7");
+  const [githubReport, setGithubReport] = useState<GithubCommitReport | null>(null);
+  const [githubJobId, setGithubJobId] = useState<string | null>(null);
+  const [isGithubBusy, setIsGithubBusy] = useState(false);
+  const [githubError, setGithubError] = useState<string | null>(null);
   const endRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const attachmentInputRef = useRef<HTMLInputElement | null>(null);
@@ -434,6 +535,77 @@ export default function App() {
       isCurrent = false;
     };
   }, [userId]);
+
+  useEffect(() => {
+    if (isBusy) {
+      return;
+    }
+
+    let isCurrent = true;
+
+    async function refreshHistory() {
+      try {
+        const chatState = await requestJson<StoredChatState>(
+          `/api/history?userId=${encodeURIComponent(userId)}`,
+          {},
+          "Не удалось обновить историю чата."
+        );
+
+        if (isCurrent) {
+          applyChatState(chatState);
+        }
+      } catch {
+        // Keep the current UI when background refresh fails.
+      }
+    }
+
+    void refreshHistory();
+    const intervalId = window.setInterval(() => {
+      void refreshHistory();
+    }, 20_000);
+
+    return () => {
+      isCurrent = false;
+      window.clearInterval(intervalId);
+    };
+  }, [userId, isBusy]);
+
+  useEffect(() => {
+    if (!githubJobId || isGithubBusy) {
+      return;
+    }
+
+    let isCurrent = true;
+    const activeJobId = githubJobId;
+
+    async function refreshReport() {
+      try {
+        const query = new URLSearchParams({
+          jobId: activeJobId
+        });
+        const report = await requestJson<GithubCommitReport>(
+          `/api/github-commits/report?${query.toString()}`,
+          {},
+          "Не удалось получить GitHub report."
+        );
+
+        if (isCurrent) {
+          setGithubReport(report);
+        }
+      } catch {
+        // Keep the current monitor state when a background refresh fails.
+      }
+    }
+
+    const intervalId = window.setInterval(() => {
+      void refreshReport();
+    }, 10_000);
+
+    return () => {
+      isCurrent = false;
+      window.clearInterval(intervalId);
+    };
+  }, [githubJobId, isGithubBusy]);
 
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
@@ -538,7 +710,7 @@ export default function App() {
       );
       const lastAssistantMessage = [...chatState.messages]
         .reverse()
-        .find((message) => message.role === "assistant" && message.meta);
+        .find((message) => message.role === "assistant" && message.meta?.model);
 
       applyChatState(chatState);
 
@@ -613,6 +785,148 @@ export default function App() {
     }
   }
 
+  async function refreshChatHistory() {
+    const chatState = await requestJson<StoredChatState>(
+      `/api/history?userId=${encodeURIComponent(userId)}`,
+      {},
+      "Не удалось обновить историю чата."
+    );
+    applyChatState(chatState);
+  }
+
+  async function refreshGithubMonitor(jobIdOverride?: string) {
+    const query = new URLSearchParams();
+    const targetJobId = jobIdOverride ?? githubJobId;
+
+    if (targetJobId) {
+      query.set("jobId", targetJobId);
+    } else {
+      query.set("owner", githubOwner.trim());
+      query.set("repo", githubRepo.trim());
+    }
+
+    const report = await requestJson<GithubCommitReport>(
+      `/api/github-commits/report?${query.toString()}`,
+      {},
+      "Не удалось получить GitHub report."
+    );
+    setGithubReport(report);
+    setGithubJobId(report.job.id);
+  }
+
+  async function scheduleGithubMonitor() {
+    const owner = githubOwner.trim();
+    const repo = githubRepo.trim();
+
+    if (!owner || !repo || isGithubBusy) {
+      return;
+    }
+
+    setIsGithubBusy(true);
+    setGithubError(null);
+
+    try {
+      const result = await requestJson<GithubCommitJobResponse>(
+        "/api/github-commits/jobs",
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json"
+          },
+          body: JSON.stringify({
+            userId,
+            owner,
+            repo,
+            intervalMinutes: 1,
+            runImmediately: true
+          })
+        },
+        "Не удалось запустить GitHub monitor."
+      );
+
+      setGithubJobId(result.job.id);
+      setGithubReport(result.immediateRun ?? {
+        job: result.job,
+        runs: [],
+        summaries: [],
+        latestSummary: null,
+        reportText: ""
+      });
+      await refreshChatHistory();
+    } catch (caughtError) {
+      setGithubError(caughtError instanceof Error ? caughtError.message : "Не удалось запустить GitHub monitor.");
+    } finally {
+      setIsGithubBusy(false);
+    }
+  }
+
+  async function runGithubMonitorNow() {
+    if (!githubJobId || isGithubBusy) {
+      return;
+    }
+
+    setIsGithubBusy(true);
+    setGithubError(null);
+
+    try {
+      const report = await requestJson<GithubCommitReport>(
+        `/api/github-commits/jobs/${encodeURIComponent(githubJobId)}/run`,
+        {
+          method: "POST"
+        },
+        "Не удалось выполнить GitHub monitor."
+      );
+      setGithubReport(report);
+      await refreshChatHistory();
+    } catch (caughtError) {
+      setGithubError(caughtError instanceof Error ? caughtError.message : "Не удалось выполнить GitHub monitor.");
+    } finally {
+      setIsGithubBusy(false);
+    }
+  }
+
+  async function updateGithubReport() {
+    if (isGithubBusy) {
+      return;
+    }
+
+    setIsGithubBusy(true);
+    setGithubError(null);
+
+    try {
+      await refreshGithubMonitor();
+    } catch (caughtError) {
+      setGithubError(caughtError instanceof Error ? caughtError.message : "Не удалось получить GitHub report.");
+    } finally {
+      setIsGithubBusy(false);
+    }
+  }
+
+  async function stopGithubMonitor() {
+    if (!githubJobId || isGithubBusy) {
+      return;
+    }
+
+    setIsGithubBusy(true);
+    setGithubError(null);
+
+    try {
+      await requestJson<{ ok: boolean }>(
+        `/api/github-commits/jobs/${encodeURIComponent(githubJobId)}`,
+        {
+          method: "DELETE"
+        },
+        "Не удалось остановить GitHub monitor."
+      );
+      setGithubJobId(null);
+      setGithubReport(null);
+    } catch (caughtError) {
+      setGithubError(caughtError instanceof Error ? caughtError.message : "Не удалось остановить GitHub monitor.");
+    } finally {
+      setIsGithubBusy(false);
+    }
+  }
+
   const contextPercent =
     contextWindowTokens && contextWindowTokens > 0
       ? Math.min(100, Math.round((contextTokens / contextWindowTokens) * 100))
@@ -623,6 +937,10 @@ export default function App() {
     contextPercent === null
       ? "лимит контекста: н/д"
       : `${contextPercent}% · ${formatNumber(contextTokens)}/${formatNumber(contextWindowTokens)}`;
+  const latestGithubRun = githubReport?.runs[0];
+  const githubMonitorLabel = githubReport
+    ? `${githubReport.job.owner}/${githubReport.job.repo} · ${githubReport.job.branch}`
+    : `${githubOwner.trim() || "owner"}/${githubRepo.trim() || "repo"}`;
 
   return (
     <main className="app-shell">
@@ -646,6 +964,87 @@ export default function App() {
             <Trash2 size={19} strokeWidth={2.1} />
           </button>
         </header>
+
+        <section className="github-monitor" aria-label="GitHub commit monitor">
+          <div className="github-monitor-title">
+            <Github size={17} strokeWidth={2.2} />
+            <span>GitHub commits</span>
+            <strong>{githubMonitorLabel}</strong>
+          </div>
+          <div className="github-monitor-controls">
+            <label className="github-field">
+              <span>Owner</span>
+              <input
+                value={githubOwner}
+                onChange={(event) => setGithubOwner(event.target.value)}
+                disabled={isGithubBusy || Boolean(githubJobId)}
+                spellCheck={false}
+              />
+            </label>
+            <label className="github-field">
+              <span>Repo</span>
+              <input
+                value={githubRepo}
+                onChange={(event) => setGithubRepo(event.target.value)}
+                disabled={isGithubBusy || Boolean(githubJobId)}
+                spellCheck={false}
+              />
+            </label>
+            <div className="github-actions">
+              <button
+                className="github-action-button github-action-button--primary"
+                type="button"
+                onClick={scheduleGithubMonitor}
+                disabled={isGithubBusy || Boolean(githubJobId) || !githubOwner.trim() || !githubRepo.trim()}
+                title="Start"
+              >
+                <Play size={15} strokeWidth={2.4} />
+                <span>Start</span>
+              </button>
+              <button
+                className="github-action-button"
+                type="button"
+                onClick={runGithubMonitorNow}
+                disabled={isGithubBusy || !githubJobId}
+                title="Run now"
+              >
+                <RefreshCw size={15} strokeWidth={2.4} />
+                <span>Run now</span>
+              </button>
+              <button
+                className="github-action-button"
+                type="button"
+                onClick={updateGithubReport}
+                disabled={isGithubBusy || (!githubJobId && (!githubOwner.trim() || !githubRepo.trim()))}
+                title="Report"
+              >
+                <RefreshCw size={15} strokeWidth={2.4} />
+                <span>Report</span>
+              </button>
+              <button
+                className="github-action-button"
+                type="button"
+                onClick={stopGithubMonitor}
+                disabled={isGithubBusy || !githubJobId}
+                title="Stop"
+              >
+                <Square size={14} strokeWidth={2.4} />
+                <span>Stop</span>
+              </button>
+            </div>
+          </div>
+          <div className="github-monitor-status">
+            <span>Job: {githubJobId ? githubJobId : "not scheduled"}</span>
+            <span>Last: {formatRunStatus(latestGithubRun)}</span>
+            <span>Next: {formatDateTime(githubReport?.job.nextRunAt)}</span>
+            <span>Summaries: {formatNumber(githubReport?.summaries.length ?? 0)}</span>
+          </div>
+          {githubError && (
+            <div className="github-monitor-error" role="alert">
+              {githubError}
+            </div>
+          )}
+        </section>
 
         <div className="message-list" aria-live="polite">
           {!hasMessages && !isLoadingHistory && (
@@ -685,7 +1084,14 @@ export default function App() {
                   <div className="message-meta">{formatUserMeta(message.inputTokens)}</div>
                 )}
                 {message.role === "assistant" && message.meta && (
-                  <div className="message-meta" title={`Модель: ${message.meta.model}`}>
+                  <div
+                    className="message-meta"
+                    title={
+                      message.meta.origin === "github_commit_summary"
+                        ? `Job: ${message.meta.summaryJobId ?? "n/a"}`
+                        : `Модель: ${message.meta.model}`
+                    }
+                  >
                     {formatAssistantMeta(message.meta)}
                   </div>
                 )}

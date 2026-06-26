@@ -5,6 +5,7 @@ import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import OpenAI from "openai";
+import { createGithubCommitService } from "./github-commit-service.js";
 
 type ChatRole = "user" | "assistant";
 
@@ -29,6 +30,12 @@ type ResponseMeta = {
   contextTokens: number | null;
   contextWindowTokens: number | null;
   model: string;
+  origin?: string;
+  summaryJobId?: string;
+  summaryRunId?: string;
+  repo?: string;
+  branch?: string;
+  commitCount?: number;
 };
 
 type StoredMessage = ChatMessage & {
@@ -88,8 +95,22 @@ const ALLOWED_ATTACHMENT_EXTENSIONS = new Set([
 ]);
 const USER_ID_PATTERN = /^[a-zA-Z0-9_-]{8,128}$/;
 const serverDir = dirname(fileURLToPath(import.meta.url));
-const historyDir = join(serverDir, "data");
+const repoRootDir = dirname(serverDir);
+const serverDataDir = process.env.SERVER_DATA_DIR?.trim() || join(serverDir, "data");
+const historyDir = serverDataDir;
 const historyFile = join(historyDir, "chat-history.json");
+const githubApiBaseUrl = process.env.GITHUB_API_BASE_URL?.trim() || "https://api.github.com";
+const githubToken = process.env.GITHUB_TOKEN?.trim() || process.env.GITHUB_PERSONAL_ACCESS_TOKEN?.trim() || null;
+const gitRemotePath = repoRootDir;
+const githubCommitsMaxPages = (() => {
+  const raw = process.env.GITHUB_COMMITS_MAX_PAGES?.trim();
+  if (!raw) {
+    return undefined;
+  }
+
+  const parsed = Number(raw);
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : undefined;
+})();
 
 const app = express();
 const port = Number(process.env.PORT ?? 3001);
@@ -203,6 +224,10 @@ function normalizeAttachmentList(value: unknown) {
   }).slice(0, 1);
 }
 
+function isGithubCommitSummaryMeta(meta: ResponseMeta | undefined) {
+  return meta?.origin === "github_commit_summary";
+}
+
 function validateIncomingAttachments(value: unknown) {
   if (value === undefined) {
     return {
@@ -252,7 +277,7 @@ function normalizeMeta(value: unknown): ResponseMeta | undefined {
     return undefined;
   }
 
-  return {
+  const meta: ResponseMeta = {
     latencyMs: normalizeNumber(value.latencyMs, 0),
     promptTokens: normalizeNullableNumber(value.promptTokens),
     completionTokens: normalizeNullableNumber(value.completionTokens),
@@ -261,6 +286,32 @@ function normalizeMeta(value: unknown): ResponseMeta | undefined {
     contextWindowTokens: normalizeNullableNumber(value.contextWindowTokens),
     model: typeof value.model === "string" && value.model.trim() ? value.model : model
   };
+
+  if (typeof value.origin === "string" && value.origin.trim()) {
+    meta.origin = value.origin.trim();
+  }
+
+  if (typeof value.summaryJobId === "string" && value.summaryJobId.trim()) {
+    meta.summaryJobId = value.summaryJobId.trim();
+  }
+
+  if (typeof value.summaryRunId === "string" && value.summaryRunId.trim()) {
+    meta.summaryRunId = value.summaryRunId.trim();
+  }
+
+  if (typeof value.repo === "string" && value.repo.trim()) {
+    meta.repo = value.repo.trim();
+  }
+
+  if (typeof value.branch === "string" && value.branch.trim()) {
+    meta.branch = value.branch.trim();
+  }
+
+  if (typeof value.commitCount === "number" && Number.isFinite(value.commitCount) && value.commitCount >= 0) {
+    meta.commitCount = value.commitCount;
+  }
+
+  return meta;
 }
 
 function normalizeStoredMessage(value: unknown): StoredMessage | null {
@@ -308,6 +359,10 @@ function deriveContextTokensInfo(messages: StoredMessage[]) {
       continue;
     }
 
+    if (isGithubCommitSummaryMeta(message.meta)) {
+      continue;
+    }
+
     hasAssistantMessages = true;
     const value = message.meta?.contextTokens ?? message.meta?.totalTokens;
 
@@ -335,6 +390,10 @@ function deriveConversationTokens(messages: StoredMessage[]) {
 
   for (const message of messages) {
     if (message.role !== "assistant") {
+      continue;
+    }
+
+    if (isGithubCommitSummaryMeta(message.meta)) {
       continue;
     }
 
@@ -465,6 +524,17 @@ function setUserState(userId: string, state: UserChatState) {
   };
 }
 
+function getMostRecentlyUpdatedUserId() {
+  const entries = Object.entries(store.users);
+
+  if (entries.length === 0) {
+    return null;
+  }
+
+  return entries
+    .sort((left, right) => Date.parse(right[1].updatedAt) - Date.parse(left[1].updatedAt))[0]?.[0] ?? null;
+}
+
 function formatAttachmentForCompletion(attachment: Attachment) {
   return [
     "Attachment metadata:",
@@ -495,6 +565,20 @@ function toCompletionMessages(messages: StoredMessage[]): ChatMessage[] {
     };
   });
 }
+
+const githubCommitService = createGithubCommitService({
+  dataDir: historyDir,
+  gitRemotePath,
+  githubApiBaseUrl,
+  githubToken,
+  getUserState,
+  setUserState,
+  getMostRecentlyUpdatedUserId,
+  enqueuePersist,
+  maxGitHubCommitsPages: githubCommitsMaxPages
+});
+
+await githubCommitService.init();
 
 function sendInvalidUserId(response: express.Response) {
   response.status(400).json({
@@ -557,6 +641,90 @@ app.delete("/api/history", async (request, response) => {
   response.json(createEmptyState());
 });
 
+app.post("/api/github-commits/jobs", async (request, response) => {
+  try {
+    const result = await githubCommitService.createJob({
+      userId: parseUserId(request.body?.userId),
+      owner: typeof request.body?.owner === "string" ? request.body.owner : null,
+      repo: typeof request.body?.repo === "string" ? request.body.repo : null,
+      branch: typeof request.body?.branch === "string" ? request.body.branch : null,
+      intervalMinutes:
+        typeof request.body?.intervalMinutes === "number" ? request.body.intervalMinutes : null,
+      runImmediately:
+        typeof request.body?.runImmediately === "boolean" ? request.body.runImmediately : null
+    });
+
+    response.status(201).json({
+      job: result.job,
+      immediateRun: result.immediateRunResult
+    });
+  } catch (error) {
+    response.status(400).json({
+      error: error instanceof Error ? error.message : "Не удалось создать job."
+    });
+  }
+});
+
+app.post("/api/github-commits/jobs/:jobId/run", async (request, response) => {
+  const jobId = typeof request.params.jobId === "string" ? request.params.jobId.trim() : "";
+
+  if (!jobId) {
+    response.status(400).json({
+      error: "jobId is required."
+    });
+    return;
+  }
+
+  try {
+    const report = await githubCommitService.runJob(jobId);
+    response.json(report);
+  } catch (error) {
+    response.status(404).json({
+      error: error instanceof Error ? error.message : "Не удалось запустить job."
+    });
+  }
+});
+
+app.get("/api/github-commits/report", (request, response) => {
+  const jobId = typeof request.query.jobId === "string" ? request.query.jobId : null;
+  const owner = typeof request.query.owner === "string" ? request.query.owner : null;
+  const repo = typeof request.query.repo === "string" ? request.query.repo : null;
+  const report = githubCommitService.getReport({ jobId, owner, repo });
+
+  if (!report) {
+    response.status(404).json({
+      error: "Report not found."
+    });
+    return;
+  }
+
+  response.json(report);
+});
+
+app.delete("/api/github-commits/jobs/:jobId", async (request, response) => {
+  const jobId = typeof request.params.jobId === "string" ? request.params.jobId.trim() : "";
+
+  if (!jobId) {
+    response.status(400).json({
+      error: "jobId is required."
+    });
+    return;
+  }
+
+  const deleted = await githubCommitService.deleteJob(jobId);
+
+  if (!deleted) {
+    response.status(404).json({
+      error: "Job not found."
+    });
+    return;
+  }
+
+  response.json({
+    ok: true
+  });
+});
+
 app.post("/api/chat", async (request, response) => {
   const userId = parseUserId(request.body?.userId);
   const content = typeof request.body?.content === "string" ? request.body.content.trim() : "";
@@ -613,16 +781,17 @@ app.post("/api/chat", async (request, response) => {
       };
     });
 
+    const latestState = getUserState(userId);
     const latencyMs = Math.round(performance.now() - startedAt);
     const answer = completion.choices[0]?.message?.content?.trim();
     const promptTokens = completion.usage?.prompt_tokens ?? null;
     const completionTokens = completion.usage?.completion_tokens ?? null;
     const totalTokens = completion.usage?.total_tokens ?? null;
     const inputTokens =
-      currentState.contextTokensExact &&
+      latestState.contextTokensExact &&
       typeof promptTokens === "number" &&
-      typeof currentState.contextTokens === "number"
-        ? Math.max(0, promptTokens - currentState.contextTokens)
+      typeof latestState.contextTokens === "number"
+        ? Math.max(0, promptTokens - latestState.contextTokens)
         : null;
 
     if (!answer) {
@@ -652,17 +821,17 @@ app.post("/api/chat", async (request, response) => {
       inputTokens
     };
     const nextState: UserChatState = {
-      ...currentState,
-      messages: [...currentState.messages, userMessageWithTokens, assistantMessage],
+      ...latestState,
+      messages: [...latestState.messages, userMessageWithTokens, assistantMessage],
       contextTokens:
-        typeof meta.contextTokens === "number" ? meta.contextTokens : currentState.contextTokens,
+        typeof meta.contextTokens === "number" ? meta.contextTokens : latestState.contextTokens,
       contextTokensExact: typeof meta.contextTokens === "number",
       conversationTokens:
         typeof totalTokens === "number"
-          ? currentState.conversationTokens + totalTokens
-          : currentState.conversationTokens,
+          ? latestState.conversationTokens + totalTokens
+          : latestState.conversationTokens,
       conversationTokensExact:
-        currentState.conversationTokensExact && typeof totalTokens === "number",
+        latestState.conversationTokensExact && typeof totalTokens === "number",
       contextWindowTokens: meta.contextWindowTokens
     };
 
