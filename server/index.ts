@@ -4,7 +4,13 @@ import express from "express";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import OpenAI from "openai";
+import { createDeepSeekClient } from "./deepseek-client.js";
+import {
+  createFailedNewsPipelineResponse,
+  getNewsPipelineResultFilePath,
+  listNewsPipelineTools,
+  runNewsPipeline
+} from "./mcp-news-pipeline.js";
 
 type ChatRole = "user" | "assistant";
 
@@ -90,6 +96,7 @@ const USER_ID_PATTERN = /^[a-zA-Z0-9_-]{8,128}$/;
 const serverDir = dirname(fileURLToPath(import.meta.url));
 const historyDir = join(serverDir, "data");
 const historyFile = join(historyDir, "chat-history.json");
+const gnewsDefaultLang = process.env.GNEWS_DEFAULT_LANG?.trim() === "en" ? "en" : "ru";
 
 const app = express();
 const port = Number(process.env.PORT ?? 3001);
@@ -101,12 +108,7 @@ const requestBodyLimit = process.env.REQUEST_BODY_LIMIT?.trim() || DEFAULT_REQUE
 app.use(cors());
 app.use(express.json({ limit: requestBodyLimit }));
 
-const client = apiKey
-  ? new OpenAI({
-      apiKey,
-      baseURL: "https://api.deepseek.com"
-    })
-  : null;
+const client = apiKey ? createDeepSeekClient(apiKey) : null;
 
 let store: ChatHistoryStore = await loadHistoryStore();
 let writeQueue: Promise<void> = Promise.resolve();
@@ -507,8 +509,79 @@ app.get("/api/health", (_request, response) => {
     ok: true,
     model,
     configured: Boolean(apiKey),
-    contextWindowTokens
+    contextWindowTokens,
+    gnewsDefaultLang
   });
+});
+
+app.get("/api/mcp/tools", async (_request, response) => {
+  try {
+    const tools = await listNewsPipelineTools();
+    response.json(tools);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "Failed to list MCP tools.";
+    response.status(502).json({
+      error: message
+    });
+  }
+});
+
+app.post("/api/mcp/news-pipeline", async (request, response) => {
+  const query = typeof request.body?.query === "string" ? request.body.query.trim() : "";
+  const lang = request.body?.lang === "en" ? "en" : request.body?.lang === "ru" ? "ru" : null;
+  const max = typeof request.body?.max === "number" && Number.isInteger(request.body.max)
+    ? request.body.max
+    : null;
+
+  if (!query) {
+    response.status(400).json({
+      error: "query is required."
+    });
+    return;
+  }
+
+  if (!lang) {
+    response.status(400).json({
+      error: "lang must be ru or en."
+    });
+    return;
+  }
+
+  if (max === null || max < 1 || max > 20) {
+    response.status(400).json({
+      error: "max must be an integer between 1 and 20."
+    });
+    return;
+  }
+
+  try {
+    const result = await runNewsPipeline(query, lang, max);
+    response.status(result.ok ? 200 : 502).json(result);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "Failed to run MCP news pipeline.";
+    response.status(502).json(createFailedNewsPipelineResponse(query, lang, max, message));
+  }
+});
+
+app.get("/api/mcp/results/:fileName", async (request, response) => {
+  const fileName = typeof request.params.fileName === "string" ? request.params.fileName.trim() : "";
+  const filePath = fileName ? getNewsPipelineResultFilePath(fileName) : null;
+
+  if (!filePath) {
+    response.status(400).json({
+      error: "Invalid markdown file name."
+    });
+    return;
+  }
+
+  try {
+    const content = await readFile(filePath, "utf8");
+    response.type("text/markdown; charset=utf-8").send(content);
+  } catch {
+    response.status(404).json({
+      error: "Markdown file not found."
+    });
+  }
 });
 
 app.get("/api/history", (request, response) => {
