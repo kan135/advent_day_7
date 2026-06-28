@@ -365,6 +365,271 @@ button {
   overflow-wrap: anywhere;
 }
 
+.mcp-orchestration {
+  display: grid;
+  gap: 10px;
+  padding-top: 4px;
+  border-top: 1px solid rgba(91, 111, 132, 0.12);
+}
+
+.mcp-server-grid {
+  display: grid;
+  gap: 8px;
+}
+
+.mcp-server-row {
+  display: grid;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid rgba(91, 111, 132, 0.12);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.72);
+}
+
+.mcp-server-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
+}
+
+.mcp-server-name {
+  min-width: 0;
+  color: #18262f;
+  font-size: 13px;
+  font-weight: 700;
+  overflow-wrap: anywhere;
+}
+
+.mcp-server-transport {
+  flex: 0 0 auto;
+  color: #607482;
+  font-size: 11px;
+  white-space: nowrap;
+  text-transform: uppercase;
+}
+
+.mcp-server-tools {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.mcp-tool-chip,
+.mcp-flow-chip {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+  padding: 6px 8px;
+  border: 1px solid rgba(95, 138, 169, 0.16);
+  border-radius: 999px;
+  background: rgba(242, 247, 250, 0.96);
+  color: #35536a;
+  font-size: 11px;
+  line-height: 1.2;
+  overflow-wrap: anywhere;
+}
+
+.mcp-orchestration-form {
+  display: grid;
+  gap: 10px;
+}
+
+.mcp-orchestration-context {
+  display: grid;
+  gap: 6px;
+}
+
+.mcp-orchestration-label {
+  color: #5a6a77;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.mcp-orchestration-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.mcp-trace--orchestration {
+  display: grid;
+  gap: 8px;
+}
+
+.mcp-route-list {
+  display: grid;
+  gap: 8px;
+}
+
+.mcp-route-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid rgba(91, 111, 132, 0.12);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.78);
+}
+
+.mcp-route-row.done {
+  border-color: rgba(64, 138, 104, 0.16);
+}
+
+.mcp-route-row.error {
+  border-color: rgba(170, 72, 61, 0.18);
+  background: #fff8f7;
+}
+
+.mcp-route-main {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+
+.mcp-route-label-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.mcp-route-order,
+.mcp-route-phase,
+.mcp-route-server,
+.mcp-route-tool {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+  padding: 4px 7px;
+  border-radius: 999px;
+  background: rgba(242, 247, 250, 0.96);
+  color: #35536a;
+  font-size: 11px;
+  line-height: 1.2;
+  overflow-wrap: anywhere;
+}
+
+.mcp-route-order {
+  background: rgba(53, 168, 121, 0.12);
+  color: #257955;
+}
+
+.mcp-route-phase {
+  background: rgba(95, 138, 169, 0.12);
+}
+
+.mcp-route-server {
+  background: rgba(91, 111, 132, 0.12);
+}
+
+.mcp-route-tool {
+  background: rgba(71, 121, 155, 0.12);
+}
+
+.mcp-route-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: #587080;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.mcp-route-reason {
+  color: #4a5d69;
+  font-size: 12px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.mcp-route-detail {
+  color: #5b6c78;
+  font-size: 12px;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.mcp-route-dialog {
+  display: grid;
+  gap: 8px;
+  margin-top: 2px;
+  padding-top: 8px;
+  border-top: 1px solid rgba(91, 111, 132, 0.1);
+}
+
+.mcp-route-dialog summary {
+  color: #2f5168;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  list-style: none;
+}
+
+.mcp-route-dialog summary::-webkit-details-marker {
+  display: none;
+}
+
+.mcp-route-dialog-body {
+  display: grid;
+  gap: 10px;
+}
+
+.mcp-route-dialog-attempt {
+  display: grid;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid rgba(91, 111, 132, 0.12);
+  border-radius: 8px;
+  background: rgba(248, 251, 253, 0.96);
+}
+
+.mcp-route-dialog-attempt-title {
+  color: #24465c;
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.mcp-route-dialog-section {
+  display: grid;
+  gap: 6px;
+}
+
+.mcp-route-dialog-section-title {
+  color: #536674;
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: none;
+}
+
+.mcp-route-dialog-section pre {
+  margin: 0;
+  max-height: 220px;
+  padding: 10px 12px;
+  overflow: auto;
+  border: 1px solid rgba(95, 138, 169, 0.16);
+  border-radius: 8px;
+  background: #ffffff;
+  color: #17364a;
+  font-size: 11px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.mcp-route-meta {
+  display: grid;
+  align-content: start;
+  gap: 4px;
+  justify-items: end;
+  color: #607482;
+  font-size: 11px;
+  line-height: 1.25;
+  white-space: nowrap;
+}
+
 .mcp-form {
   display: grid;
   gap: 12px;
@@ -900,6 +1165,15 @@ button {
   }
 
   .mcp-trace-meta {
+    justify-items: start;
+    white-space: normal;
+  }
+
+  .mcp-route-row {
+    grid-template-columns: 1fr;
+  }
+
+  .mcp-route-meta {
     justify-items: start;
     white-space: normal;
   }

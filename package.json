@@ -8,7 +8,8 @@
     "dev:server": "tsx watch server/index.ts",
     "dev:web": "vite --host 0.0.0.0",
     "build": "tsc --noEmit && vite build",
-    "mcp:check": "tsx server/mcp-news-pipeline-check.ts",
+    "mcp:check": "tsx server/mcp-news-pipeline-check.ts && tsx server/mcp-orchestration-check.ts",
+    "orchestration:check": "tsx server/mcp-orchestration-check.ts",
     "preview": "vite preview --host 0.0.0.0",
     "start": "tsx server/index.ts"
   },

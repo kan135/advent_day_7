@@ -11,6 +11,11 @@ import {
   listNewsPipelineTools,
   runNewsPipeline
 } from "./mcp-news-pipeline.js";
+import {
+  createFailedResearchReportResponse,
+  listOrchestrationTools,
+  runResearchReport
+} from "./mcp-orchestration.js";
 
 type ChatRole = "user" | "assistant";
 
@@ -526,6 +531,18 @@ app.get("/api/mcp/tools", async (_request, response) => {
   }
 });
 
+app.get("/api/mcp/orchestration/tools", async (_request, response) => {
+  try {
+    const tools = await listOrchestrationTools();
+    response.json(tools);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "Failed to list orchestration MCP tools.";
+    response.status(502).json({
+      error: message
+    });
+  }
+});
+
 app.post("/api/mcp/news-pipeline", async (request, response) => {
   const query = typeof request.body?.query === "string" ? request.body.query.trim() : "";
   const lang = request.body?.lang === "en" ? "en" : request.body?.lang === "ru" ? "ru" : null;
@@ -560,6 +577,43 @@ app.post("/api/mcp/news-pipeline", async (request, response) => {
   } catch (error) {
     const message = error instanceof Error ? error.message : "Failed to run MCP news pipeline.";
     response.status(502).json(createFailedNewsPipelineResponse(query, lang, max, message));
+  }
+});
+
+app.post("/api/mcp/orchestration/research-report", async (request, response) => {
+  const query = typeof request.body?.query === "string" ? request.body.query.trim() : "";
+  const lang = request.body?.lang === "en" ? "en" : request.body?.lang === "ru" ? "ru" : null;
+  const max = typeof request.body?.max === "number" && Number.isInteger(request.body.max)
+    ? request.body.max
+    : null;
+
+  if (!query) {
+    response.status(400).json({
+      error: "query is required."
+    });
+    return;
+  }
+
+  if (!lang) {
+    response.status(400).json({
+      error: "lang must be ru or en."
+    });
+    return;
+  }
+
+  if (max === null || max < 1 || max > 20) {
+    response.status(400).json({
+      error: "max must be an integer between 1 and 20."
+    });
+    return;
+  }
+
+  try {
+    const result = await runResearchReport(query, lang, max);
+    response.status(result.ok ? 200 : 502).json(result);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "Failed to run orchestration research report.";
+    response.status(502).json(createFailedResearchReportResponse(query, lang, max, message));
   }
 });
 

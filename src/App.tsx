@@ -54,6 +54,10 @@ type McpToolInfo = {
   description?: string;
 };
 
+type OrchestrationServerName = "news-server" | "analysis-server" | "files-server";
+type OrchestrationPhase = "discover" | "decide" | "call";
+type OrchestrationToolName = "listTools" | "search" | "rankArticles" | "summarize" | "saveToFile";
+
 type McpTraceEntry = {
   id: string;
   operation: "listTools" | "callTool";
@@ -68,9 +72,93 @@ type McpTraceEntry = {
   preview: string;
 };
 
+type OrchestrationRouteEntry = {
+  id: string;
+  order: number;
+  phase: OrchestrationPhase;
+  server: OrchestrationServerName;
+  toolName: OrchestrationToolName;
+  reason: string;
+  status: "done" | "error";
+  durationMs: number;
+  inputSummary: string;
+  outputSummary: string;
+  isError: boolean;
+  preview: string;
+  deepSeekDialog?: DeepSeekDialog;
+};
+
+type DeepSeekDialogAttempt = {
+  attempt: number;
+  request: {
+    model: string;
+    messages: Array<{
+      role: "system" | "user";
+      content: string;
+    }>;
+    response_format?: {
+      type?: string;
+    };
+    stream?: boolean;
+    temperature?: number;
+    thinking?: {
+      type?: string;
+    };
+  };
+  response: {
+    attempt: number;
+    rawContent: string;
+    parsedJson?: unknown;
+    parsedDecision?: {
+      server?: OrchestrationServerName;
+      toolName?: OrchestrationToolName;
+      reason?: string;
+    } | null;
+    error?: string;
+  };
+  validation: {
+    accepted: boolean;
+    reason?: string;
+    error?: string;
+    selectedTarget?: {
+      server: OrchestrationServerName;
+      toolName: OrchestrationToolName;
+    };
+  };
+};
+
+type DeepSeekDialog = {
+  attempts: DeepSeekDialogAttempt[];
+};
+
+type OrchestrationServerInfo = {
+  name: OrchestrationServerName;
+  transport: "stdio";
+  entrypoint: string;
+  tools: McpToolInfo[];
+};
+
+type OrchestrationStage = {
+  name: "discover" | "search" | "rankArticles" | "summarize" | "saveToFile";
+  status: "pending" | "running" | "done" | "error";
+  detail?: string;
+};
+
+type RankedArticle = NewsPipelineResponse["articles"][number] & {
+  score: number;
+  matchedTerms: string[];
+  position: number;
+  reason: string;
+};
+
 type McpToolsResponse = {
   tools: McpToolInfo[];
   mcpTrace?: McpTraceEntry[];
+};
+
+type OrchestrationToolsResponse = {
+  servers: OrchestrationServerInfo[];
+  routeTimeline: OrchestrationRouteEntry[];
 };
 
 type NewsLanguage = "ru" | "en";
@@ -103,6 +191,22 @@ type NewsPipelineResponse = {
   fileName: string | null;
   fileUrl: string | null;
   mcpTrace?: McpTraceEntry[];
+  error?: string;
+};
+
+type OrchestrationResearchReportResponse = {
+  ok: boolean;
+  query: string;
+  lang: NewsLanguage;
+  max: number;
+  stages: OrchestrationStage[];
+  servers: OrchestrationServerInfo[];
+  routeTimeline: OrchestrationRouteEntry[];
+  articles: NewsPipelineResponse["articles"];
+  rankedArticles: RankedArticle[];
+  summary: string | null;
+  fileName: string | null;
+  fileUrl: string | null;
   error?: string;
 };
 
@@ -463,6 +567,31 @@ function normalizeNewsArticle(value: unknown) {
   };
 }
 
+function normalizeRankedArticle(value: unknown): RankedArticle | null {
+  const article = normalizeNewsArticle(value);
+  if (!article || !value || typeof value !== "object") {
+    return null;
+  }
+
+  const candidate = value as Partial<RankedArticle>;
+  if (
+    typeof candidate.score !== "number" ||
+    !Array.isArray(candidate.matchedTerms) ||
+    typeof candidate.position !== "number" ||
+    typeof candidate.reason !== "string"
+  ) {
+    return null;
+  }
+
+  return {
+    ...article,
+    score: candidate.score,
+    matchedTerms: candidate.matchedTerms.filter((term): term is string => typeof term === "string"),
+    position: candidate.position,
+    reason: candidate.reason
+  };
+}
+
 function normalizeNewsPipelineStage(value: unknown): NewsPipelineStage | null {
   if (!value || typeof value !== "object") {
     return null;
@@ -550,6 +679,303 @@ function normalizeMcpTraceList(value: unknown) {
   });
 }
 
+function normalizeMcpToolInfo(value: unknown): McpToolInfo | null {
+  if (!value || typeof value !== "object") {
+    return null;
+  }
+
+  const candidate = value as Partial<McpToolInfo>;
+  if (typeof candidate.name !== "string" || !candidate.name.trim()) {
+    return null;
+  }
+
+  return {
+    name: candidate.name,
+    description: typeof candidate.description === "string" ? candidate.description : undefined
+  };
+}
+
+function normalizeMcpToolInfoList(value: unknown) {
+  if (!Array.isArray(value)) {
+    return [];
+  }
+
+  return value.flatMap((entry) => {
+    const normalized = normalizeMcpToolInfo(entry);
+    return normalized ? [normalized] : [];
+  });
+}
+
+function normalizeOrchestrationRouteEntry(value: unknown): OrchestrationRouteEntry | null {
+  if (!value || typeof value !== "object") {
+    return null;
+  }
+
+  const candidate = value as Partial<OrchestrationRouteEntry>;
+  if (candidate.phase !== "discover" && candidate.phase !== "decide" && candidate.phase !== "call") {
+    return null;
+  }
+
+  if (
+    candidate.server !== "news-server" &&
+    candidate.server !== "analysis-server" &&
+    candidate.server !== "files-server"
+  ) {
+    return null;
+  }
+
+  if (
+    candidate.toolName !== "listTools" &&
+    candidate.toolName !== "search" &&
+    candidate.toolName !== "rankArticles" &&
+    candidate.toolName !== "summarize" &&
+    candidate.toolName !== "saveToFile"
+  ) {
+    return null;
+  }
+
+  if (candidate.status !== "done" && candidate.status !== "error") {
+    return null;
+  }
+
+  return {
+    id: typeof candidate.id === "string" ? candidate.id : `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+    order: typeof candidate.order === "number" && Number.isFinite(candidate.order) ? candidate.order : 0,
+    phase: candidate.phase,
+    server: candidate.server,
+    toolName: candidate.toolName,
+    reason: typeof candidate.reason === "string" ? candidate.reason : "",
+    status: candidate.status,
+    durationMs:
+      typeof candidate.durationMs === "number" && Number.isFinite(candidate.durationMs)
+        ? candidate.durationMs
+        : 0,
+    inputSummary: typeof candidate.inputSummary === "string" ? candidate.inputSummary : "",
+    outputSummary: typeof candidate.outputSummary === "string" ? candidate.outputSummary : "",
+    isError: candidate.isError === true,
+    preview: typeof candidate.preview === "string" ? candidate.preview : "",
+    deepSeekDialog: normalizeDeepSeekDialog(candidate.deepSeekDialog)
+  };
+}
+
+function normalizeDeepSeekDialog(value: unknown): DeepSeekDialog | undefined {
+  if (!value || typeof value !== "object") {
+    return undefined;
+  }
+
+  const candidate = value as Partial<DeepSeekDialog> & {
+    attempts?: unknown;
+  };
+
+  if (!Array.isArray(candidate.attempts)) {
+    return undefined;
+  }
+
+  const attempts = candidate.attempts.flatMap((attempt) => {
+    if (!attempt || typeof attempt !== "object") {
+      return [];
+    }
+
+    const candidateAttempt = attempt as Partial<DeepSeekDialogAttempt> & {
+      request?: unknown;
+      response?: unknown;
+      validation?: unknown;
+    };
+
+    const request = candidateAttempt.request;
+    const response = candidateAttempt.response;
+    const validation = candidateAttempt.validation;
+
+    if (
+      typeof candidateAttempt.attempt !== "number" ||
+      !Number.isFinite(candidateAttempt.attempt) ||
+      !request ||
+      typeof request !== "object" ||
+      !response ||
+      typeof response !== "object" ||
+      !validation ||
+      typeof validation !== "object"
+    ) {
+      return [];
+    }
+
+    const candidateRequest = request as DeepSeekDialogAttempt["request"] & {
+      messages?: unknown;
+    };
+    const candidateResponse = response as DeepSeekDialogAttempt["response"];
+    const candidateValidation = validation as DeepSeekDialogAttempt["validation"];
+
+    if (!Array.isArray(candidateRequest.messages)) {
+      return [];
+    }
+
+    return [
+      {
+        attempt: candidateAttempt.attempt,
+        request: {
+          model: typeof candidateRequest.model === "string" ? candidateRequest.model : "",
+          messages: candidateRequest.messages.flatMap((message) => {
+            if (!message || typeof message !== "object") {
+              return [];
+            }
+
+            const candidateMessage = message as {
+              role?: unknown;
+              content?: unknown;
+            };
+
+            if (
+              (candidateMessage.role !== "system" && candidateMessage.role !== "user") ||
+              typeof candidateMessage.content !== "string"
+            ) {
+              return [];
+            }
+
+            return [
+              {
+                role: candidateMessage.role as "system" | "user",
+                content: candidateMessage.content
+              }
+            ];
+          }),
+          response_format:
+            candidateRequest.response_format && typeof candidateRequest.response_format === "object"
+              ? {
+                  type:
+                    typeof candidateRequest.response_format.type === "string"
+                      ? candidateRequest.response_format.type
+                      : undefined
+                }
+              : undefined,
+          stream: typeof candidateRequest.stream === "boolean" ? candidateRequest.stream : undefined,
+          temperature:
+            typeof candidateRequest.temperature === "number" && Number.isFinite(candidateRequest.temperature)
+              ? candidateRequest.temperature
+              : undefined,
+          thinking:
+            candidateRequest.thinking && typeof candidateRequest.thinking === "object"
+              ? {
+                  type:
+                    typeof candidateRequest.thinking.type === "string"
+                      ? candidateRequest.thinking.type
+                      : undefined
+                }
+              : undefined
+        },
+        response: {
+          attempt:
+            typeof candidateResponse.attempt === "number" && Number.isFinite(candidateResponse.attempt)
+              ? candidateResponse.attempt
+              : candidateAttempt.attempt,
+          rawContent: typeof candidateResponse.rawContent === "string" ? candidateResponse.rawContent : "",
+          parsedJson: candidateResponse.parsedJson,
+          parsedDecision:
+            candidateResponse.parsedDecision && typeof candidateResponse.parsedDecision === "object"
+              ? {
+                  server:
+                    candidateResponse.parsedDecision.server === "news-server" ||
+                    candidateResponse.parsedDecision.server === "analysis-server" ||
+                    candidateResponse.parsedDecision.server === "files-server"
+                      ? candidateResponse.parsedDecision.server
+                      : undefined,
+                  toolName:
+                    candidateResponse.parsedDecision.toolName === "search" ||
+                    candidateResponse.parsedDecision.toolName === "rankArticles" ||
+                    candidateResponse.parsedDecision.toolName === "summarize" ||
+                    candidateResponse.parsedDecision.toolName === "saveToFile"
+                      ? candidateResponse.parsedDecision.toolName
+                      : undefined,
+                  reason: typeof candidateResponse.parsedDecision.reason === "string"
+                    ? candidateResponse.parsedDecision.reason
+                    : undefined
+                }
+              : candidateResponse.parsedDecision === null
+                ? null
+                : undefined,
+          error: typeof candidateResponse.error === "string" ? candidateResponse.error : undefined
+        },
+        validation: {
+          accepted: candidateValidation.accepted === true,
+          reason: typeof candidateValidation.reason === "string" ? candidateValidation.reason : undefined,
+          error: typeof candidateValidation.error === "string" ? candidateValidation.error : undefined,
+          selectedTarget:
+            candidateValidation.selectedTarget &&
+            typeof candidateValidation.selectedTarget === "object" &&
+            (candidateValidation.selectedTarget.server === "news-server" ||
+              candidateValidation.selectedTarget.server === "analysis-server" ||
+              candidateValidation.selectedTarget.server === "files-server") &&
+            (candidateValidation.selectedTarget.toolName === "search" ||
+              candidateValidation.selectedTarget.toolName === "rankArticles" ||
+              candidateValidation.selectedTarget.toolName === "summarize" ||
+              candidateValidation.selectedTarget.toolName === "saveToFile")
+              ? {
+                  server: candidateValidation.selectedTarget.server,
+                  toolName: candidateValidation.selectedTarget.toolName
+                }
+              : undefined
+        }
+      }
+    ];
+  });
+
+  if (attempts.length === 0) {
+    return undefined;
+  }
+
+  return { attempts };
+}
+
+function normalizeOrchestrationRouteList(value: unknown) {
+  if (!Array.isArray(value)) {
+    return [];
+  }
+
+  return value.flatMap((entry) => {
+    const normalized = normalizeOrchestrationRouteEntry(entry);
+    return normalized ? [normalized] : [];
+  });
+}
+
+function normalizeOrchestrationServerInfo(value: unknown): OrchestrationServerInfo | null {
+  if (!value || typeof value !== "object") {
+    return null;
+  }
+
+  const candidate = value as Partial<OrchestrationServerInfo> & {
+    tools?: unknown;
+  };
+
+  if (
+    candidate.name !== "news-server" &&
+    candidate.name !== "analysis-server" &&
+    candidate.name !== "files-server"
+  ) {
+    return null;
+  }
+
+  if (candidate.transport !== "stdio" || typeof candidate.entrypoint !== "string") {
+    return null;
+  }
+
+  return {
+    name: candidate.name,
+    transport: candidate.transport,
+    entrypoint: candidate.entrypoint,
+    tools: normalizeMcpToolInfoList(candidate.tools)
+  };
+}
+
+function normalizeOrchestrationServerList(value: unknown) {
+  if (!Array.isArray(value)) {
+    return [];
+  }
+
+  return value.flatMap((entry) => {
+    const normalized = normalizeOrchestrationServerInfo(entry);
+    return normalized ? [normalized] : [];
+  });
+}
+
 function normalizeNewsPipelineResponse(
   payload: unknown,
   fallback: {
@@ -607,6 +1033,134 @@ function normalizeNewsPipelineResponse(
     fileName: typeof candidate.fileName === "string" ? candidate.fileName : null,
     fileUrl: typeof candidate.fileUrl === "string" ? candidate.fileUrl : null,
     mcpTrace: normalizeMcpTraceList(candidate.mcpTrace),
+    error: typeof candidate.error === "string" ? candidate.error : undefined
+  };
+}
+
+function normalizeOrchestrationResearchReportResponse(
+  payload: unknown,
+  fallback: {
+    query: string;
+    lang: NewsLanguage;
+    max: number;
+    error: string;
+  }
+): OrchestrationResearchReportResponse {
+  if (!payload || typeof payload !== "object") {
+    return {
+      ok: false,
+      query: fallback.query,
+      lang: fallback.lang,
+      max: fallback.max,
+      stages: [
+        { name: "discover", status: "pending" },
+        { name: "search", status: "pending" },
+        { name: "rankArticles", status: "pending" },
+        { name: "summarize", status: "pending" },
+        { name: "saveToFile", status: "pending" }
+      ],
+      servers: [],
+      routeTimeline: [],
+      articles: [],
+      rankedArticles: [],
+      summary: null,
+      fileName: null,
+      fileUrl: null,
+      error: fallback.error
+    };
+  }
+
+  const candidate = payload as Partial<OrchestrationResearchReportResponse> & {
+    stages?: unknown;
+    servers?: unknown;
+    routeTimeline?: unknown;
+    articles?: unknown;
+    rankedArticles?: unknown;
+  };
+
+  if (
+    typeof candidate.ok !== "boolean" ||
+    typeof candidate.query !== "string" ||
+    !isNewsLanguage(candidate.lang) ||
+    typeof candidate.max !== "number" ||
+    !Array.isArray(candidate.stages) ||
+    !Array.isArray(candidate.servers) ||
+    !Array.isArray(candidate.routeTimeline) ||
+    !Array.isArray(candidate.articles) ||
+    !Array.isArray(candidate.rankedArticles)
+  ) {
+    const fallbackError =
+      typeof candidate.error === "string" && candidate.error.trim() ? candidate.error : fallback.error;
+    return normalizeOrchestrationResearchReportResponse(
+      null,
+      {
+        ...fallback,
+        error: fallbackError
+      }
+    );
+  }
+
+  const stages = candidate.stages.flatMap((stage) => {
+    if (!stage || typeof stage !== "object") {
+      return [];
+    }
+
+    const candidateStage = stage as Partial<OrchestrationStage>;
+    if (
+      candidateStage.name !== "discover" &&
+      candidateStage.name !== "search" &&
+      candidateStage.name !== "rankArticles" &&
+      candidateStage.name !== "summarize" &&
+      candidateStage.name !== "saveToFile"
+    ) {
+      return [];
+    }
+
+    if (
+      candidateStage.status !== "pending" &&
+      candidateStage.status !== "running" &&
+      candidateStage.status !== "done" &&
+      candidateStage.status !== "error"
+    ) {
+      return [];
+    }
+
+    return [
+      {
+        name: candidateStage.name,
+        status: candidateStage.status,
+        detail: typeof candidateStage.detail === "string" ? candidateStage.detail : undefined
+      }
+    ];
+  });
+
+  return {
+    ok: candidate.ok,
+    query: candidate.query,
+    lang: candidate.lang,
+    max: candidate.max,
+    stages: stages.length > 0
+      ? stages
+      : [
+          { name: "discover", status: "pending" },
+          { name: "search", status: "pending" },
+          { name: "rankArticles", status: "pending" },
+          { name: "summarize", status: "pending" },
+          { name: "saveToFile", status: "pending" }
+        ],
+    servers: normalizeOrchestrationServerList(candidate.servers),
+    routeTimeline: normalizeOrchestrationRouteList(candidate.routeTimeline),
+    articles: candidate.articles.flatMap((article) => {
+      const normalized = normalizeNewsArticle(article);
+      return normalized ? [normalized] : [];
+    }),
+    rankedArticles: candidate.rankedArticles.flatMap((article) => {
+      const normalized = normalizeRankedArticle(article);
+      return normalized ? [normalized] : [];
+    }),
+    summary: typeof candidate.summary === "string" ? candidate.summary : null,
+    fileName: typeof candidate.fileName === "string" ? candidate.fileName : null,
+    fileUrl: typeof candidate.fileUrl === "string" ? candidate.fileUrl : null,
     error: typeof candidate.error === "string" ? candidate.error : undefined
   };
 }
@@ -716,6 +1270,132 @@ function formatMcpTraceSummary(trace: McpTraceEntry) {
   return `${trace.server} · ${trace.transport} · ${trace.isError ? "error" : "ok"}`;
 }
 
+function formatOrchestrationStageStatus(status: OrchestrationStage["status"]) {
+  if (status === "running") {
+    return "в работе";
+  }
+
+  if (status === "done") {
+    return "готово";
+  }
+
+  if (status === "error") {
+    return "ошибка";
+  }
+
+  return "ожидание";
+}
+
+function formatOrchestrationStageName(name: OrchestrationStage["name"]) {
+  if (name === "discover") {
+    return "Обнаружение";
+  }
+
+  if (name === "search") {
+    return "Поиск";
+  }
+
+  if (name === "rankArticles") {
+    return "Ранжирование";
+  }
+
+  if (name === "summarize") {
+    return "Сводка";
+  }
+
+  return "Сохранение";
+}
+
+function formatOrchestrationPhase(phase: OrchestrationPhase) {
+  if (phase === "discover") {
+    return "обнаружение";
+  }
+
+  if (phase === "decide") {
+    return "выбор";
+  }
+
+  return "вызов";
+}
+
+function formatOrchestrationToolName(toolName: OrchestrationToolName) {
+  if (toolName === "listTools") {
+    return "список инструментов";
+  }
+
+  if (toolName === "search") {
+    return "поиск";
+  }
+
+  if (toolName === "rankArticles") {
+    return "ранжирование";
+  }
+
+  if (toolName === "summarize") {
+    return "сводка";
+  }
+
+  return "сохранение";
+}
+
+function formatOrchestrationRouteStatus(status: OrchestrationRouteEntry["status"]) {
+  return status === "done" ? "готово" : "ошибка";
+}
+
+function getOrchestrationRouteIcon(status: OrchestrationRouteEntry["status"]) {
+  if (status === "done") {
+    return <CheckCircle2 size={14} strokeWidth={2.1} />;
+  }
+
+  return <AlertTriangle size={14} strokeWidth={2.1} />;
+}
+
+function formatOrchestrationRouteSummary(entry: OrchestrationRouteEntry) {
+  return `${entry.server} · ${formatOrchestrationPhase(entry.phase)} · ${entry.isError ? "ошибка" : "ок"}`;
+}
+
+function stringifyOrchestrationJson(value: unknown) {
+  try {
+    return JSON.stringify(value, null, 2) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+function renderDeepSeekDialog(dialog: DeepSeekDialog | undefined) {
+  if (!dialog || dialog.attempts.length === 0) {
+    return null;
+  }
+
+  return (
+    <details className="mcp-route-dialog">
+      <summary>Полный JSON</summary>
+      <div className="mcp-route-dialog-body">
+        {dialog.attempts.map((attempt) => (
+          <div key={attempt.attempt} className="mcp-route-dialog-attempt">
+            <div className="mcp-route-dialog-attempt-title">Попытка {attempt.attempt}</div>
+
+            <section className="mcp-route-dialog-section">
+              <div className="mcp-route-dialog-section-title">Запрос backend -&gt; DeepSeek</div>
+              <pre>{stringifyOrchestrationJson(attempt.request)}</pre>
+            </section>
+
+            <section className="mcp-route-dialog-section">
+              <div className="mcp-route-dialog-section-title">Ответ DeepSeek -&gt; backend</div>
+              <pre>{stringifyOrchestrationJson(attempt.response)}</pre>
+            </section>
+
+            <section className="mcp-route-dialog-section">
+              <div className="mcp-route-dialog-section-title">Валидация backend</div>
+              <pre>{stringifyOrchestrationJson(attempt.validation)}</pre>
+            </section>
+          </div>
+        ))}
+      </div>
+    </details>
+  );
+}
+
 export default function App() {
   const [userId] = useState(getOrCreateUserId);
   const [messages, setMessages] = useState<UiMessage[]>([]);
@@ -741,6 +1421,12 @@ export default function App() {
   const [newsPipeline, setNewsPipeline] = useState<NewsPipelineResponse | null>(null);
   const [isRunningNewsPipeline, setIsRunningNewsPipeline] = useState(false);
   const [newsPipelineError, setNewsPipelineError] = useState<string | null>(null);
+  const [orchestrationServers, setOrchestrationServers] = useState<OrchestrationServerInfo[]>([]);
+  const [orchestrationRouteTimeline, setOrchestrationRouteTimeline] = useState<OrchestrationRouteEntry[]>([]);
+  const [isLoadingOrchestrationTools, setIsLoadingOrchestrationTools] = useState(true);
+  const [orchestrationReport, setOrchestrationReport] = useState<OrchestrationResearchReportResponse | null>(null);
+  const [isRunningOrchestration, setIsRunningOrchestration] = useState(false);
+  const [orchestrationError, setOrchestrationError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const endRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
@@ -811,6 +1497,42 @@ export default function App() {
     }
 
     void loadMcpTools();
+
+    return () => {
+      isCurrent = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    let isCurrent = true;
+
+    async function loadOrchestrationTools() {
+      setIsLoadingOrchestrationTools(true);
+
+      try {
+        const tools = await requestJson<OrchestrationToolsResponse>(
+          "/api/mcp/orchestration/tools",
+          {},
+          "Не удалось загрузить Orchestration MCP tools."
+        );
+
+        if (isCurrent) {
+          setOrchestrationServers(tools.servers);
+          setOrchestrationRouteTimeline(normalizeOrchestrationRouteList(tools.routeTimeline));
+        }
+      } catch {
+        if (isCurrent) {
+          setOrchestrationServers([]);
+          setOrchestrationRouteTimeline([]);
+        }
+      } finally {
+        if (isCurrent) {
+          setIsLoadingOrchestrationTools(false);
+        }
+      }
+    }
+
+    void loadOrchestrationTools();
 
     return () => {
       isCurrent = false;
@@ -1054,6 +1776,70 @@ export default function App() {
     }
   }
 
+  async function runOrchestrationResearchReport(event?: FormEvent<HTMLFormElement>) {
+    event?.preventDefault();
+
+    const query = newsQuery.trim();
+    const normalizedMax = Number.isFinite(newsMax) ? Math.trunc(newsMax) : 5;
+    const max = Math.max(1, Math.min(20, normalizedMax));
+
+    if (!query || isRunningOrchestration) {
+      return;
+    }
+
+    setOrchestrationError(null);
+    setOrchestrationReport(null);
+    setIsRunningOrchestration(true);
+
+    try {
+      const result = await requestPipelineJson(
+        "/api/mcp/orchestration/research-report",
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json"
+          },
+          body: JSON.stringify({
+            query,
+            lang: newsLang,
+            max
+          })
+        },
+        "Не удалось запустить Orchestration MCP."
+      );
+      const normalized = normalizeOrchestrationResearchReportResponse(result.data, {
+        query,
+        lang: newsLang,
+        max,
+        error: `Orchestration MCP завершился с ошибкой (${result.status}).`
+      });
+
+      setOrchestrationReport(normalized);
+      setOrchestrationServers(normalized.servers);
+      setOrchestrationRouteTimeline(normalized.routeTimeline);
+
+      if (!result.ok) {
+        setOrchestrationError(
+          normalized.error ?? `Orchestration MCP завершился с ошибкой (${result.status}).`
+        );
+      }
+    } catch (caughtError) {
+      const message =
+        caughtError instanceof Error ? caughtError.message : "Не удалось запустить Orchestration MCP.";
+      setOrchestrationReport(
+        normalizeOrchestrationResearchReportResponse(null, {
+          query,
+          lang: newsLang,
+          max,
+          error: message
+        })
+      );
+      setOrchestrationError(message);
+    } finally {
+      setIsRunningOrchestration(false);
+    }
+  }
+
   function handleKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
     if (event.key === "Enter" && !event.shiftKey) {
       event.preventDefault();
@@ -1132,6 +1918,22 @@ export default function App() {
     : mcpToolNames.length > 0
       ? mcpToolNames.join(" · ")
       : "tools не загружены";
+  const orchestrationStages = orchestrationReport?.stages ?? [
+    { name: "discover", status: "pending" as const },
+    { name: "search", status: "pending" as const },
+    { name: "rankArticles", status: "pending" as const },
+    { name: "summarize", status: "pending" as const },
+    { name: "saveToFile", status: "pending" as const }
+  ];
+  const orchestrationRouteEntries = orchestrationReport?.routeTimeline ?? orchestrationRouteTimeline;
+  const orchestrationFileUrl = orchestrationReport?.fileUrl ? orchestrationReport.fileUrl : null;
+  const orchestrationToolSummary = isLoadingOrchestrationTools
+    ? "registry загружается..."
+    : orchestrationServers.length > 0
+      ? orchestrationServers
+          .map((server) => `${server.name}:${server.tools.map((tool) => tool.name).join(",") || "none"}`)
+          .join(" · ")
+      : "registry не загружен";
 
   return (
     <main className="app-shell">
@@ -1309,7 +2111,7 @@ export default function App() {
         </form>
         </section>
 
-        <aside className="mcp-panel" aria-label="MCP news pipeline">
+        <aside className="mcp-panel" aria-label="MCP workflows">
           <div className="mcp-header">
             <div className="mcp-title">
               <div className="mcp-eyebrow">MCP news pipeline</div>
@@ -1483,6 +2285,179 @@ export default function App() {
                 Статей: {newsPipeline.articles.length} · язык: {newsPipeline.lang.toUpperCase()}
               </div>
             ) : null}
+          </section>
+
+          <section className="mcp-orchestration" aria-label="Orchestration MCP">
+            <div className="mcp-section-title">
+              <Search size={14} strokeWidth={2.2} />
+              <span>Orchestration MCP</span>
+            </div>
+
+            <div className="mcp-server-grid" aria-label="Registered MCP servers">
+              {orchestrationServers.length > 0 ? (
+                orchestrationServers.map((server) => (
+                  <div key={server.name} className="mcp-server-row">
+                    <div className="mcp-server-head">
+                      <span className="mcp-server-name">{server.name}</span>
+                      <span className="mcp-server-transport">{server.transport}</span>
+                    </div>
+                    <div className="mcp-server-tools">
+                      {server.tools.length > 0 ? (
+                        server.tools.map((tool) => (
+                          <span key={`${server.name}-${tool.name}`} className="mcp-tool-chip" title={tool.description}>
+                            {tool.name}
+                          </span>
+                        ))
+                      ) : (
+                        <span className="mcp-placeholder">tools не загружены</span>
+                      )}
+                    </div>
+                  </div>
+                ))
+              ) : (
+                <div className="mcp-placeholder">
+                  {isLoadingOrchestrationTools
+                    ? "Registry загружается..."
+                    : "Registry пока недоступен."}
+                </div>
+              )}
+            </div>
+
+            <form className="mcp-orchestration-form" onSubmit={runOrchestrationResearchReport}>
+              <div className="mcp-orchestration-context">
+                <span className="mcp-orchestration-label">Current flow</span>
+                <div className="mcp-orchestration-chips">
+                  <span className="mcp-flow-chip" title="Запрос">
+                    {newsQuery.trim() || "—"}
+                  </span>
+                  <span className="mcp-flow-chip" title="Язык">
+                    {newsLang.toUpperCase()}
+                  </span>
+                  <span className="mcp-flow-chip" title="Макс. статей">
+                    {newsMax}
+                  </span>
+                </div>
+              </div>
+
+              <button
+                className="run-button"
+                type="submit"
+                disabled={isRunningOrchestration || !newsQuery.trim()}
+              >
+                {isRunningOrchestration ? (
+                  <>
+                    <LoaderCircle size={16} strokeWidth={2.2} className="is-spinning" />
+                    Выполняю
+                  </>
+                ) : (
+                  <>
+                    <Play size={16} strokeWidth={2.2} />
+                    Research report
+                  </>
+                )}
+              </button>
+            </form>
+
+            {orchestrationError && (
+              <div className="mcp-error" role="alert">
+                {orchestrationError}
+              </div>
+            )}
+
+            <section className="mcp-stage-list" aria-label="Orchestration stages">
+              {orchestrationStages.map((stage) => (
+                <div key={stage.name} className={`mcp-stage ${stage.status}`}>
+                  <div className="mcp-stage-row">
+                    <span className="mcp-stage-name">{formatOrchestrationStageName(stage.name)}</span>
+                    <span className="mcp-stage-status">
+                      {getPipelineStageIcon(stage.status)}
+                      {formatOrchestrationStageStatus(stage.status)}
+                    </span>
+                  </div>
+                  {stage.detail && <div className="mcp-stage-detail">{stage.detail}</div>}
+                </div>
+              ))}
+            </section>
+
+            <section className="mcp-trace mcp-trace--orchestration" aria-label="Маршрут выполнения">
+              <div className="mcp-section-title">
+                <Search size={14} strokeWidth={2.2} />
+                <span>Маршрут выполнения</span>
+              </div>
+              {orchestrationRouteEntries.length > 0 ? (
+                <div className="mcp-route-list">
+                  {orchestrationRouteEntries.map((entry) => (
+                    <div
+                      key={entry.id}
+                      className={`mcp-route-row ${entry.status}`}
+                      title={`${entry.reason}\nВход: ${entry.inputSummary}\nВыход: ${entry.outputSummary}`}
+                    >
+                      <div className="mcp-route-main">
+                        <div className="mcp-route-label-row">
+                          <span className="mcp-route-order">#{entry.order}</span>
+                          <span className="mcp-route-phase">{formatOrchestrationPhase(entry.phase)}</span>
+                          <span className="mcp-route-server">{entry.server}</span>
+                          <span className="mcp-route-tool">{formatOrchestrationToolName(entry.toolName)}</span>
+                          <span className="mcp-route-status">
+                            {getOrchestrationRouteIcon(entry.status)}
+                            {formatOrchestrationRouteStatus(entry.status)}
+                          </span>
+                        </div>
+                        <div className="mcp-route-reason">{entry.reason}</div>
+                        <div className="mcp-route-detail">{entry.preview || entry.outputSummary}</div>
+                        {renderDeepSeekDialog(entry.deepSeekDialog)}
+                      </div>
+                      <div className="mcp-route-meta">
+                        <span>{formatMcpTraceDuration(entry.durationMs)}</span>
+                        <span>{entry.isError ? "ошибка" : "ок"}</span>
+                        <span>{formatOrchestrationRouteSummary(entry)}</span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <div className="mcp-placeholder">
+                  {isLoadingOrchestrationTools
+                    ? "Маршрут загрузится вместе с реестром серверов."
+                    : "Маршрут появится после запуска отчета."}
+                </div>
+              )}
+            </section>
+
+            <section className="mcp-summary" aria-label="Research summary">
+              <div className="mcp-section-title">
+                <Languages size={14} strokeWidth={2.2} />
+                <span>Research summary</span>
+              </div>
+              <div className="mcp-summary-preview">
+                {orchestrationReport?.summary ? (
+                  <pre>{orchestrationReport.summary}</pre>
+                ) : (
+                  <div className="mcp-placeholder">
+                    Summary will appear after the research report runs.
+                  </div>
+                )}
+              </div>
+            </section>
+
+            <section className="mcp-results" aria-label="Research report output">
+              <div className="mcp-section-title">
+                <ExternalLink size={14} strokeWidth={2.2} />
+                <span>Saved report</span>
+              </div>
+              {orchestrationReport?.fileName && orchestrationFileUrl ? (
+                <a className="mcp-file-link" href={orchestrationFileUrl} target="_blank" rel="noreferrer">
+                  {orchestrationReport.fileName}
+                </a>
+              ) : (
+                <div className="mcp-placeholder">Report has not been saved yet.</div>
+              )}
+              {orchestrationReport?.rankedArticles.length ? (
+                <div className="mcp-articles-meta">
+                  Articles: {orchestrationReport.articles.length} · ranked: {orchestrationReport.rankedArticles.length}
+                </div>
+              ) : null}
+            </section>
           </section>
         </aside>
       </div>
